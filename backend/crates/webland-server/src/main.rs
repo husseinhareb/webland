@@ -15,6 +15,7 @@ mod wallpaper;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
     tracing::info!(protocol = webland_protocol::VERSION, "webland: starting");
+    stop_on_signal()?;
 
     // The session's own bus, started before anything that speaks to it. The
     // applications the compositor launches register their tray icons here, and
@@ -32,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (on_frame, poll_input, wake) = if let Some(addr) = std::env::var("WEBLAND_WS")
         .ok()
-        .and_then(|value| value.parse().ok())
+        .and_then(|value| value.parse::<std::net::SocketAddr>().ok())
     {
         let token = auth::load()?;
         // The page is served on its own port (trunk's, by default), and the
@@ -42,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sink = transport::FrameSink::new();
         let (client_tx, mut client_rx) = tokio::sync::mpsc::unbounded_channel();
         transport::spawn_server(
-            addr,
+            std::net::TcpListener::bind(addr)?,
             sink.clone(),
             client_tx,
             bus.as_ref().map(|bus| bus.address().to_owned()),
@@ -83,4 +84,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         webland_compositor::run_winit(on_frame, poll_input, bus.as_ref())
     }
+}
+
+/// Turn Ctrl+C and SIGTERM into a clean return from the compositor's loop, so
+/// the session bus and audio sink are dropped rather than orphaned. A second
+/// signal exits at once, for a shutdown that has hung.
+fn stop_on_signal() -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    let (mut interrupt, mut terminate) = runtime.block_on(async {
+        Ok::<_, std::io::Error>((
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        ))
+    })?;
+    std::thread::Builder::new()
+        .name("webland-signals".to_owned())
+        .spawn(move || {
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = interrupt.recv() => {}
+                    _ = terminate.recv() => {}
+                }
+                tracing::info!("stopping");
+                webland_compositor::stop();
+                tokio::select! {
+                    _ = interrupt.recv() => {}
+                    _ = terminate.recv() => {}
+                }
+                std::process::exit(130);
+            });
+        })?;
+    Ok(())
 }

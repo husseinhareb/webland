@@ -1,6 +1,6 @@
 //! Opening the socket and wiring it to the scene.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -133,8 +133,13 @@ pub fn connect(
     }));
     follow_keymap(transport.clone(), settings);
     follow_window(transport.clone());
+    // Close and error both land here, often one after the other.
+    let waiting = Cell::new(false);
     transport.on_close(Box::new(move || {
         status.set(String::from(DISCONNECTED));
+        if !waiting.replace(true) {
+            reload_when_back();
+        }
     }));
 
     // Acks are sent when the scene says a frame is on screen, not when one
@@ -225,6 +230,44 @@ pub fn connect(
     }));
 
     Some(transport)
+}
+
+/// How long to wait between looks for a backend that has gone away.
+const RETRY_MS: i32 = 2000;
+
+/// Reload the page once the backend answers again.
+///
+/// A reload rather than a fresh socket: the scene would keep every window that
+/// closed while the page was away, and a reload rebuilds it from what the
+/// compositor announces, with the layout restored (`scene::remembered`). The
+/// probe is the wallpaper endpoint, which answers 200 or 404 to a page whose
+/// token it takes. A refusal is not retried, since reloading cannot fix the
+/// token, and a 5xx is the page's own proxy reporting the backend down.
+fn reload_when_back() {
+    let retry = Closure::once_into_js(|| {
+        wasm_bindgen_futures::spawn_local(async {
+            let Some(window) = web_sys::window() else {
+                return;
+            };
+            let status =
+                wasm_bindgen_futures::JsFuture::from(window.fetch_with_str("/api/wallpaper"))
+                    .await
+                    .ok()
+                    .and_then(|response| response.dyn_into::<web_sys::Response>().ok())
+                    .map(|response| response.status());
+            match status {
+                Some(401 | 403) => {}
+                Some(code) if code < 500 => {
+                    let _ = window.location().reload();
+                }
+                _ => reload_when_back(),
+            }
+        });
+    });
+    if let Some(window) = web_sys::window() {
+        let _ = window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(retry.unchecked_ref(), RETRY_MS);
+    }
 }
 
 /// Follow the window: the browser is the display, so its size is the screen

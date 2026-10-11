@@ -36,6 +36,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use webland_core::{Rect, Size, SurfaceId};
 use webland_protocol::{
@@ -131,15 +132,29 @@ use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{Interest, Mode as Trigger, PostAction};
 pub use smithay::reexports::calloop::ping::{PingSource, make_ping};
 use smithay::wayland::output::OutputHandler;
+use smithay::wayland::shm::{ShmHandler, ShmState, with_buffer_contents};
 use smithay::wayland::xwayland_shell::XWaylandShellState;
 use smithay::xwayland::{X11Surface, X11Wm, XWaylandClientData};
-use smithay::wayland::shm::{ShmHandler, ShmState, with_buffer_contents};
 use smithay::{
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
-    delegate_fractional_scale, delegate_output, delegate_viewporter, delegate_pointer_constraints, delegate_primary_selection,
-    delegate_relative_pointer, delegate_seat, delegate_shm, delegate_xdg_decoration,
-    delegate_xdg_shell, delegate_xwayland_shell,
+    delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
+    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
+    delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell, delegate_xwayland_shell,
 };
+
+/// Set to end the main loop at its next pass.
+///
+/// A signal used to kill the process where it stood, so nothing `main` held was
+/// dropped: the session's `dbus-daemon` outlived every server stopped with
+/// Ctrl+C, one orphan per run. Returning from the loop instead lets `main`
+/// unwind and take the bus and the audio sink down with it.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Ask the compositor to stop. Safe from any thread; the loop sees it within a
+/// frame, since it never waits longer than one tick.
+pub fn stop() {
+    STOP.store(true, Ordering::Relaxed);
+}
 
 /// Compositor state. Holds the protocol globals and the seat; owns everything a
 /// Wayland client interacts with.
@@ -1052,6 +1067,12 @@ impl FrameClock {
         }
     }
 
+    /// Stop waiting on frames already sent: whoever they went to is starting
+    /// over from a keyframe and will not ack them.
+    fn restart(&mut self) {
+        self.sent.clear();
+    }
+
     /// Whether to fire frame callbacks this iteration.
     fn should_tick(&mut self, now: std::time::Instant) -> bool {
         while self
@@ -1753,6 +1774,13 @@ fn drain_client(
             }
             ClientMessage::RequestKeyframe => {
                 state.keyframe = true;
+                // Asked for by a page that has just connected, more often than
+                // not, and the frames sent to the one before it will never be
+                // acked. Left to go stale they shut the pipe for most of a
+                // second after every reconnect.
+                for tracked in known.values_mut() {
+                    tracked.clock.restart();
+                }
                 // "Send me everything" includes what the launcher can start: a
                 // browser that just connected has no list yet.
                 state.announce_applications = true;
@@ -2618,7 +2646,7 @@ pub fn run_winit(
             _ => {}
         });
 
-        if let PumpStatus::Exit(_) = status {
+        if matches!(status, PumpStatus::Exit(_)) || STOP.load(Ordering::Relaxed) {
             return Ok(());
         }
 
@@ -2885,6 +2913,9 @@ pub fn run_headless(
     let mut next_surface_id: u64 = 0;
     let mut next_tick = std::time::Instant::now();
     loop {
+        if STOP.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         if let Some(stream) = listener.accept()? {
             // The handle is dropped: the display owns the connection, and the
             // `Vec` these used to be pushed into only ever grew, one entry per
@@ -3174,6 +3205,20 @@ mod tests {
         assert!(clock.should_tick(now));
         clock.on_send(now);
         assert!(!clock.should_tick(now));
+    }
+
+    #[test]
+    fn frame_clock_restarts_without_waiting_out_a_gone_browser() {
+        let now = Instant::now();
+        let mut clock = FrameClock::new();
+        for _ in 0..INITIAL_FRAME_CREDIT {
+            clock.on_send(now);
+        }
+        assert!(!clock.should_tick(now));
+        // Those frames went to a page that has since reloaded; the new one asks
+        // for a keyframe and the pipe opens at once, not a second later.
+        clock.restart();
+        assert!(clock.should_tick(now));
     }
 
     #[test]

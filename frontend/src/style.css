@@ -486,6 +486,11 @@ body {
   background: #1c1c22;
   color: #c8c8d0;
   font: 500 0.9rem/1.2 system-ui, sans-serif;
+  /* Above every window, whose z-index only grows as windows are raised, and
+     below the shell's own layers from the snap preview up. It is read, never
+     clicked, so it lets the pointer through to the window under it. */
+  z-index: 2147481000;
+  pointer-events: none;
 }
 
 /* A window whose client draws its own titlebar: ours would sit directly above

@@ -75,11 +75,20 @@ impl FrameSink {
     }
 }
 
+const OUTGOING_CAPACITY: usize = 64;
+
+/// How long a browser may sit with its queue full before it is given up on.
+///
+/// Dropping it the moment the queue filled cost a link that merely hiccupped
+/// (a keyframe burst over a slow hop) the whole session. Waiting holds this
+/// browser's frames back in the broadcast queue instead, and if that overflows
+/// too, the lag is answered with a keyframe; only a browser that has stopped
+/// reading altogether runs out the clock.
+const STALL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// A connected browser: push [`ServerMessage`]s out, pull [`ClientMessage`]s in.
 ///
 /// Encoding/decoding and socket I/O run on background tasks; this handle just
-const OUTGOING_CAPACITY: usize = 64;
-
 /// moves typed messages across channels.
 #[derive(Debug)]
 pub struct Connection {
@@ -88,9 +97,14 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Queue a message for the browser. Returns `false` if the connection is gone or channel is full.
-    pub fn send(&self, message: ServerMessage) -> bool {
-        self.outgoing.try_send(message).is_ok()
+    /// Queue a message for the browser, waiting for room if it is behind.
+    /// Returns `false` once the connection is gone, or has been stalled for
+    /// longer than [`STALL`].
+    pub async fn send(&self, message: ServerMessage) -> bool {
+        matches!(
+            tokio::time::timeout(STALL, self.outgoing.send(message)).await,
+            Ok(Ok(()))
+        )
     }
 
     /// A handle for pushing messages from somewhere other than the frame loop;
@@ -104,11 +118,6 @@ impl Connection {
     pub async fn recv(&mut self) -> Option<ClientMessage> {
         self.incoming.recv().await
     }
-}
-
-/// Bind a listening socket. Callers should pass a `127.0.0.1` address.
-pub async fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
-    TcpListener::bind(addr).await
 }
 
 #[derive(Clone)]
@@ -274,7 +283,9 @@ async fn serve_connection(
 
     // Inform browser of the current wallpaper stored on the server:
     let wallpaper_url = crate::wallpaper::load_url();
-    let _ = connection.send(ServerMessage::Wallpaper { url: wallpaper_url });
+    let _ = connection
+        .send(ServerMessage::Wallpaper { url: wallpaper_url })
+        .await;
 
     // Subscribed once there is somewhere to put the frames:
     // a subscription nobody reads from fills up and reports
@@ -283,9 +294,8 @@ async fn serve_connection(
     loop {
         tokio::select! {
             incoming = connection.recv() => match incoming {
-                // The ack both releases a withheld frame
-                // here and credits the compositor's frame
-                // clock.
+                // The ack credits the compositor's frame
+                // clock for that surface.
                 Some(ClientMessage::FramePresented { id }) => {
                     let _ = client_tx.send(ClientMessage::FramePresented { id });
                 }
@@ -330,7 +340,8 @@ async fn serve_connection(
             },
             frame = frames.recv() => match frame {
                 Ok(message) => {
-                    if !connection.send(message) {
+                    if !connection.send(message).await {
+                        tracing::warn!(%peer, "browser stopped reading; dropping it");
                         break;
                     }
                 }
@@ -359,7 +370,7 @@ async fn serve_connection(
 /// Enabled via the `WEBLAND_WS` env var so it never interferes with the window.
 /// Every request has to carry `token` (see [`crate::auth`]).
 pub fn spawn_server(
-    addr: SocketAddr,
+    listener: std::net::TcpListener,
     sink: FrameSink,
     client: mpsc::UnboundedSender<ClientMessage>,
     bus: Option<String>,
@@ -386,14 +397,22 @@ pub fn spawn_server(
                 let tray = Tray::start(sink.clone(), bus.as_deref()).await;
                 let notifications = Notifications::start(sink.clone(), bus.as_deref()).await;
 
-                let listener = match bind(addr).await {
+                // Bound by the caller, before this thread exists: a port that
+                // cannot be had is the caller's error to report, and a browser
+                // that connects early is queued rather than refused.
+                let listener = match listener
+                    .set_nonblocking(true)
+                    .and_then(|()| TcpListener::from_std(listener))
+                {
                     Ok(listener) => listener,
                     Err(err) => {
-                        tracing::error!(%err, %addr, "failed to bind websocket transport");
+                        tracing::error!(%err, "failed to adopt websocket listener");
                         return;
                     }
                 };
-                tracing::info!(%addr, "websocket transport listening");
+                if let Ok(addr) = listener.local_addr() {
+                    tracing::info!(%addr, "websocket transport listening");
+                }
 
                 let state = AppState {
                     sink: sink.clone(),
@@ -447,11 +466,33 @@ pub fn spawn_server(
 
 #[cfg(test)]
 mod tests {
-    use super::{Connection, FrameSink, bind, mpsc, spawn_server, upgrade};
+    use super::{Connection, FrameSink, mpsc, spawn_server, upgrade};
     use futures_util::{SinkExt, StreamExt};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
     use webland_core::{Point, Rect, Size, SurfaceId};
+
+    /// A browser that falls behind for a moment is waited for, not dropped:
+    /// the send that finds the queue full completes once a slot frees.
+    #[tokio::test]
+    async fn a_full_queue_waits_for_room() {
+        let (outgoing, mut sent) = mpsc::channel(super::OUTGOING_CAPACITY);
+        let (_input, incoming) = mpsc::unbounded_channel();
+        let connection = Connection { outgoing, incoming };
+        let cursor = || webland_protocol::ServerMessage::Cursor {
+            name: String::from("default"),
+        };
+        for _ in 0..super::OUTGOING_CAPACITY {
+            assert!(connection.send(cursor()).await);
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            sent.recv().await;
+            // Still reading, as far as the connection can tell.
+            std::future::pending::<()>().await;
+        });
+        assert!(connection.send(cursor()).await);
+    }
 
     /// Accept one connection and finish its handshake, as the server loop does.
     async fn accept(listener: &TcpListener) -> Connection {
@@ -498,26 +539,26 @@ mod tests {
     /// leaves behind, and the accept loop used to sit in `accept_async` on it.
     ///
     /// Against the real [`spawn_server`], because the loop is the thing being
-    /// tested. The port is one the kernel just handed out and we let go of
-    /// again, which is as close to reserving one as a test can get.
+    /// tested, on a listener bound here so the port is never let go of: a
+    /// port reserved by binding and releasing it can be handed to a parallel
+    /// test in between, and a probe at a port nobody holds yet can connect to
+    /// itself and take it. Either failed the suite about half its runs.
     #[tokio::test]
     async fn a_silent_peer_does_not_block_the_next_browser() {
-        let addr = {
-            let scratch = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-            scratch.local_addr().unwrap()
-        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
         let (client_tx, _client_rx) = mpsc::unbounded_channel();
         // No bus: this test is about the socket, and a tray would only put a
         // watcher on somebody else's session.
-        spawn_server(addr, FrameSink::new(), client_tx, None, String::from("t"));
+        spawn_server(
+            listener,
+            FrameSink::new(),
+            client_tx,
+            None,
+            String::from("t"),
+        );
 
-        // The server binds on a thread of its own; wait for the port to answer.
-        let silent = loop {
-            if let Ok(stream) = tokio::net::TcpStream::connect(addr).await {
-                break stream;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        };
+        let silent = tokio::net::TcpStream::connect(addr).await.unwrap();
 
         let connected = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -525,8 +566,8 @@ mod tests {
         )
         .await;
         assert!(
-            connected.is_ok_and(|result| result.is_ok()),
-            "a browser could not connect behind a peer that never handshakes"
+            matches!(connected, Ok(Ok(_))),
+            "a browser could not connect behind a peer that never handshakes: {connected:?}"
         );
         drop(silent);
     }
@@ -535,21 +576,16 @@ mod tests {
     /// this is what stops any page on any site from opening the desktop.
     #[tokio::test]
     async fn the_socket_is_refused_without_the_token() {
-        let addr = {
-            let scratch = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-            scratch.local_addr().unwrap()
-        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
         let (client_tx, _client_rx) = mpsc::unbounded_channel();
         spawn_server(
-            addr,
+            listener,
             FrameSink::new(),
             client_tx,
             None,
             String::from("right"),
         );
-        while tokio::net::TcpStream::connect(addr).await.is_err() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
 
         for cookie in [None, Some("wrong"), Some("righ"), Some("rightt")] {
             assert!(
@@ -586,28 +622,30 @@ mod tests {
 
     #[tokio::test]
     async fn frames_round_trip_over_websocket() {
-        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
         let server = tokio::spawn(async move {
             let mut connection = accept(&listener).await;
             let input = connection.recv().await.unwrap();
-            connection.send(ServerMessage::SurfaceCreated(SurfaceCreated {
-                id: SurfaceId(7),
-                size: Size {
-                    width: 1920,
-                    height: 1080,
-                },
-                content: Rect {
-                    x: 0,
-                    y: 0,
-                    width: 1920,
-                    height: 1080,
-                },
-                parent: None,
-                decorated: true,
-                scale: 120,
-            }));
+            connection
+                .send(ServerMessage::SurfaceCreated(SurfaceCreated {
+                    id: SurfaceId(7),
+                    size: Size {
+                        width: 1920,
+                        height: 1080,
+                    },
+                    content: Rect {
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                    parent: None,
+                    decorated: true,
+                    scale: 120,
+                }))
+                .await;
             input
         });
 

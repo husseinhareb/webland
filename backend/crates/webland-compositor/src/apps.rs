@@ -297,30 +297,45 @@ fn icon_path(name: &str) -> Option<PathBuf> {
         let path = PathBuf::from(name);
         return path.is_file().then_some(path);
     }
+    let home = std::env::var("HOME").unwrap_or_default();
+    find_icon(
+        &[
+            PathBuf::from(format!("{home}/.local/share/icons")),
+            PathBuf::from(format!("{home}/.icons")),
+            PathBuf::from("/usr/share/icons"),
+        ],
+        name,
+    )
+}
+
+/// [`icon_path`] for a name, under the given icon directories.
+fn find_icon(roots: &[PathBuf], name: &str) -> Option<PathBuf> {
     // A name with a slash in it would climb out of the icon directories.
     if name.contains('/') || name.is_empty() {
         return None;
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    let roots = [
-        format!("{home}/.local/share/icons"),
-        format!("{home}/.icons"),
-        String::from("/usr/share/icons"),
-    ];
-    for root in &roots {
-        let hicolor = PathBuf::from(format!("{root}/hicolor"));
+    for root in roots {
+        let hicolor = root.join("hicolor");
         // Read the sizes rather than guess them, applications install at
         // whatever size they please, 512 as readily as 48, and take the
         // smallest that is still crisp: the panel draws these about 20px, where
         // a 48px png costs a few KB and the scalable svg can cost a hundred.
+        // Smaller ones come after, largest first: a tray applet installs its
+        // status icons at 22px and nothing else, and a small icon beats an
+        // initial.
         let mut sizes: Vec<u32> = std::fs::read_dir(&hicolor)
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|entry| entry.file_name().to_str()?.split_once('x')?.0.parse().ok())
-            .filter(|size| *size >= 48)
             .collect();
-        sizes.sort_unstable();
+        sizes.sort_unstable_by_key(|&size| {
+            if size >= 48 {
+                (0, size)
+            } else {
+                (1, u32::MAX - size)
+            }
+        });
         for size in sizes {
             let path = hicolor.join(format!("{size}x{size}/apps/{name}.png"));
             if path.is_file() {
@@ -339,6 +354,24 @@ fn icon_path(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// An icon from an application's own icon directory, as a `data:` URL.
+///
+/// A tray item may name a directory of its own (`IconThemePath`), most often a
+/// flat one it wrote its icons into, which no theme lookup would search.
+#[must_use]
+pub fn own_icon_data_url(dir: &str, name: &str) -> Option<String> {
+    if !dir.starts_with('/') || name.contains('/') || name.is_empty() {
+        return None;
+    }
+    let dir = PathBuf::from(dir);
+    ["png", "svg"]
+        .iter()
+        .map(|ext| dir.join(format!("{name}.{ext}")))
+        .find(|path| path.is_file())
+        .or_else(|| find_icon(&[dir], name))
+        .and_then(|path| path.to_str().and_then(icon_data_url))
 }
 
 /// An icon as a `data:` URL, ready to hang on an `<img>`.
@@ -485,7 +518,9 @@ fn split_args(command: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{argv, base64, icon_path, override_for, parse_overrides, sources, split_args};
+    use super::{
+        argv, base64, find_icon, icon_path, override_for, parse_overrides, sources, split_args,
+    };
 
     #[test]
     fn removing_an_entry_changes_what_a_directory_holds() {
@@ -628,6 +663,29 @@ mod tests {
             argv("x ~backup file~", "/home/u"),
             ["x", "~backup", "file~"]
         );
+    }
+
+    #[test]
+    fn small_icons_are_found_when_there_is_nothing_larger() {
+        let root = std::env::temp_dir().join(format!("webland-icons-{}", std::process::id()));
+        for (size, name) in [(22, "status"), (16, "status"), (64, "app"), (256, "app")] {
+            let dir = root.join(format!("hicolor/{size}x{size}/apps"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.png")), b"png").unwrap();
+        }
+        let found = |name| {
+            find_icon(std::slice::from_ref(&root), name)
+                .map(|path| path.strip_prefix(&root).unwrap().to_owned())
+        };
+        // Only installed small, as a tray applet's status icons are: the
+        // largest of them, rather than nothing.
+        assert_eq!(
+            found("status"),
+            Some("hicolor/22x22/apps/status.png".into())
+        );
+        // Installed large too: the smallest that is still crisp.
+        assert_eq!(found("app"), Some("hicolor/64x64/apps/app.png".into()));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

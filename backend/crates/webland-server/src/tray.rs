@@ -394,7 +394,8 @@ async fn follow_item_changes(
 ///
 /// The item's own pixmap first, because it is what the application drew and is
 /// current; a network applet's icon says whether it is connected. The icon
-/// name is the fallback, resolved against the icon theme like any other.
+/// name is the fallback, looked for in the item's own icon directory and then
+/// in the icon theme like any other.
 async fn icon_for(item: &StatusNotifierItemProxy<'_>) -> Option<String> {
     if let Ok(pixmaps) = item.icon_pixmap().await
         && let Some((width, height, argb)) = best_pixmap(&pixmaps)
@@ -409,7 +410,9 @@ async fn icon_for(item: &StatusNotifierItemProxy<'_>) -> Option<String> {
     if name.is_empty() {
         return None;
     }
-    webland_compositor::apps::icon_data_url(&name)
+    let own = item.icon_theme_path().await.unwrap_or_default();
+    webland_compositor::apps::own_icon_data_url(&own, &name)
+        .or_else(|| webland_compositor::apps::icon_data_url(&name))
 }
 
 /// The largest pixmap that is not bigger than [`MAX_PIXMAP`], or the smallest
