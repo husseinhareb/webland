@@ -211,10 +211,12 @@ Measured on localhost with a release build in Chrome, on a Ryzen 7 5700 with a R
 | kitty scrolling flat out, 1280x800 | 39.8 frames/s, 588 KiB/s (about 4.8 Mbit/s) |
 | vkcube, 1168x560 window | 59 to 62 frames/s, 1.0 MB/s, server at 4 to 5% of a core |
 | Four vkcube windows at once | 62.4 frames/s each, 4.0 MB/s in total, server at 10% of a core |
-| vkcube at 2560x1440, encode only | 62.4 frames/s, about 1.0 MB/s |
-| vkcube at 3840x2160, encode only | 61.1 frames/s, about 1.1 MB/s |
+| vkcube maximized at 2560x1440, software decode | 60.2 frames/s, about 1.0 MB/s, browser at 1.5 cores |
+| vkcube maximized at 3840x2160, software decode | 36.8 frames/s, about 0.6 MB/s, browser at 2.2 cores |
 
-The vkcube rows were measured before the compositor started pacing to the browser's refresh rate; on a 60 Hz screen it now runs at exactly 60. The bandwidth is H.264 doing what deflate could not: the same scrolling terminal cost about 47 Mbit/s as deflated damage rectangles. The bitrate hardly moves with resolution, so at 4K it is the image quality that gives, not the frame rate. The 1440p and 4K rows had no browser attached, since a 1080p screen cannot show a viewport that big, so decoding at those sizes is still unmeasured.
+The two windowed vkcube rows were measured before the compositor started pacing to the browser's refresh rate; on a 60 Hz screen it now runs at exactly 60. The bandwidth is H.264 doing what deflate could not: the same scrolling terminal cost about 47 Mbit/s as deflated damage rectangles.
+
+The 1440p and 4K rows ran in headless Chromium with a viewport of that size, and headless Chromium has no hardware video decoder, so they show the slow case: a browser decoding in software. At 4K that decode is the limit. The server stays at 5% of a core, and with no browser attached the encoder alone keeps 61 frames/s at that size, at about 1.1 MB/s, so the bitrate hardly moves with resolution. A browser that decodes on the GPU should not hit that limit, but that has not been measured yet.
 
 Latency is measured in the page and shown above the desktop, because both the input and the frame it causes happen in the browser, whose clock is the one that matters. To measure the wire cost on your own machine, the `measure` example connects exactly as the browser does and reports frames and bytes per second:
 

@@ -19,8 +19,8 @@ mod state;
 mod window;
 
 pub use geometry::{
-    ActiveResize, Grab, MIN_SURFACE, ResizeDirection, SnapZone, coord, desktop_bounds, drag_origin,
-    element_at, maximized_size, pixel_ratio, pixels, whole_blocks, workspace_at,
+    ActiveResize, Grab, MIN_SURFACE, ResizeDirection, SnapZone, client_size, coord, desktop_bounds,
+    drag_origin, element_at, maximized_size, pixel_ratio, pixels, whole_blocks, workspace_at,
 };
 pub use settings::Settings;
 pub use state::{CursorArt, Scene};

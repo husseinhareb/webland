@@ -8,8 +8,8 @@ use webland_protocol::{ClientMessage, encode};
 use crate::protocol::WebSocketTransport;
 
 use super::{
-    ActiveResize, MIN_SURFACE, ResizeDirection, Scene, SnapZone, coord, desktop_bounds,
-    drag_origin, maximized_size, pixel_ratio, pixels, whole_blocks, workspace_at,
+    ActiveResize, MIN_SURFACE, ResizeDirection, Scene, SnapZone, client_size, coord,
+    desktop_bounds, drag_origin, maximized_size, pixel_ratio, pixels, whole_blocks, workspace_at,
 };
 
 /// How close to an edge a titlebar drag has to get before it offers to snap.
@@ -27,7 +27,7 @@ impl Scene {
             self.set_maximized(id, true);
             if let Ok(frame) = encode(&ClientMessage::SetMaximized {
                 id: SurfaceId(id),
-                size: Some(maximized_size()),
+                size: Some(maximized_size(self.decorated(id))),
             }) {
                 transport.send(&frame);
             }
@@ -53,6 +53,12 @@ impl Scene {
         }
     }
 
+    /// Whether the shell draws this window's titlebar.
+    fn decorated(&self, id: u64) -> bool {
+        self.windows
+            .with_untracked(|ws| ws.iter().find(|w| w.id == id).is_none_or(|w| w.decorated))
+    }
+
     /// Toggle a window's maximized state.
     pub fn toggle_maximize(&self, id: u64, transport: &WebSocketTransport) {
         let is_snapped_or_max = self.is_snapped(id) || self.is_maximized(id);
@@ -62,14 +68,15 @@ impl Scene {
     /// Snap a window to a half or maximize.
     pub fn apply_snap(&self, id: u64, zone: SnapZone, transport: &WebSocketTransport) {
         let (vw, vh) = desktop_bounds();
-        let ratio = pixel_ratio();
         match zone {
             SnapZone::Maximize => {
                 self.set_maximized_with_transport(id, true, transport);
             }
             SnapZone::Left => {
-                let half_w = whole_blocks(pixels(vw * 0.5 * ratio));
-                let full_h = whole_blocks(pixels(vh * ratio));
+                let Size {
+                    width: half_w,
+                    height: full_h,
+                } = client_size(vw * 0.5, vh, self.decorated(id), true);
                 self.snap_to(id, SnapZone::Left, half_w, full_h, 0, 0);
                 if let Ok(frame) = encode(&ClientMessage::SetMaximized {
                     id: SurfaceId(id),
@@ -88,8 +95,10 @@ impl Scene {
                 }
             }
             SnapZone::Right => {
-                let half_w = whole_blocks(pixels(vw * 0.5 * ratio));
-                let full_h = whole_blocks(pixels(vh * ratio));
+                let Size {
+                    width: half_w,
+                    height: full_h,
+                } = client_size(vw * 0.5, vh, self.decorated(id), true);
                 let x = coord(vw * 0.5);
                 self.snap_to(id, SnapZone::Right, half_w, full_h, x, 0);
                 if let Ok(frame) = encode(&ClientMessage::SetMaximized {

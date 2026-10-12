@@ -75,15 +75,37 @@ pub fn desktop_bounds() -> (f64, f64) {
     (width, height.max(200.0))
 }
 
-/// The whole desktop, in device pixels: everything the panel has not taken.
+/// The shell's titlebar, in CSS pixels: `.titlebar` in `style.css`.
+const TITLEBAR: f64 = 28.0;
+
+/// The window frame's border on each side, in CSS pixels: `.window` in
+/// `style.css`. A maximized window has none.
+const BORDER: f64 = 1.0;
+
+/// What a client may draw at, in device pixels, for its window to fill a box of
+/// `width` by `height` CSS pixels.
+///
+/// The box is the window, chrome and all, so the shell's own share comes off
+/// first: the titlebar, unless the client draws its own, and the border, unless
+/// the window is maximized. Configuring the client at the whole box put the
+/// bottom of every maximized or snapped window under the panel, a titlebar's
+/// height of it.
 #[must_use]
-pub fn maximized_size() -> Size {
-    let (width, height) = desktop_bounds();
+pub fn client_size(width: f64, height: f64, decorated: bool, bordered: bool) -> Size {
     let ratio = pixel_ratio();
+    let border = if bordered { 2.0 * BORDER } else { 0.0 };
+    let titlebar = if decorated { TITLEBAR } else { 0.0 };
     Size {
-        width: whole_blocks(pixels(width * ratio)),
-        height: whole_blocks(pixels(height * ratio)),
+        width: whole_blocks(pixels((width - border) * ratio)),
+        height: whole_blocks(pixels((height - border - titlebar) * ratio)),
     }
+}
+
+/// The whole desktop, everything the panel has not taken, as a client size.
+#[must_use]
+pub fn maximized_size(decorated: bool) -> Size {
+    let (width, height) = desktop_bounds();
+    client_size(width, height, decorated, false)
 }
 
 /// How wide and tall one H.264 macroblock is.

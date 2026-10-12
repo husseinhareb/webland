@@ -57,8 +57,8 @@ impl Default for FrameSink {
 }
 
 impl FrameSink {
-    /// Create a sink with a bounded backlog; a browser that falls too far behind
-    /// drops frames (it will be paced properly in Phase 2's backpressure work).
+    /// Create a sink with a bounded backlog; a browser that falls further
+    /// behind than that is disconnected, and reloads.
     #[must_use]
     pub fn new() -> Self {
         let (frames, _) = broadcast::channel(256);
@@ -345,15 +345,17 @@ async fn serve_connection(
                         break;
                     }
                 }
-                // The broadcast queue overflowed and frames
-                // were lost. The decoder is now applying
-                // deltas against a reference it never
-                // received, so ask for a keyframe rather
-                // than let it render nonsense until the
-                // next one happens along.
+                // The broadcast queue overflowed and messages
+                // were lost, and not only frames: a keyframe
+                // would re-send every window still open, but
+                // not undo one that closed, so a lost
+                // `SurfaceDestroyed` left a dead window on the
+                // page for good. Dropping the browser costs it
+                // a reload, which the page does by itself, and
+                // rebuilds everything it holds from scratch.
                 Err(broadcast::error::RecvError::Lagged(dropped)) => {
-                    tracing::warn!(dropped, "browser fell behind; resyncing");
-                    let _ = client_tx.send(ClientMessage::RequestKeyframe);
+                    tracing::warn!(%peer, dropped, "browser fell too far behind; dropping it");
+                    break;
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
