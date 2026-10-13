@@ -1324,3 +1324,67 @@ body.pointer-locked * {
   color: #fff;
 }
 
+
+/* Greeter: the login screen in front of the desktop. */
+.greeter {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  background:
+    radial-gradient(70rem 40rem at 18% -10%, #1d2333 0%, transparent 60%),
+    radial-gradient(60rem 40rem at 100% 100%, #221d2e 0%, transparent 55%),
+    #0d0d11;
+}
+
+.greeter-icon {
+  margin-bottom: 0.75rem;
+  font-size: 2rem;
+  color: #9a9aaa;
+}
+
+.greeter input,
+.greeter button {
+  box-sizing: border-box;
+  width: 18rem;
+  border: 1px solid #262630;
+  border-radius: 6px;
+  padding: 0.65rem 0.8rem;
+  font: 400 0.9rem/1 system-ui, sans-serif;
+}
+
+.greeter input {
+  background: #1b1b23;
+  color: #e6e6ea;
+}
+
+.greeter input:focus {
+  outline: none;
+  border-color: rgba(59, 130, 246, 0.85);
+}
+
+.greeter button {
+  background: #283044;
+  color: #fff;
+  cursor: pointer;
+}
+
+.greeter button:hover:not(:disabled) {
+  background: #323c55;
+}
+
+.greeter button:disabled,
+.greeter input:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.greeter-message {
+  min-height: 1.2em;
+  margin: 0;
+  color: #f87171;
+  font: 400 0.85rem/1.2 system-ui, sans-serif;
+}

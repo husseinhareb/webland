@@ -191,6 +191,13 @@ impl Scene {
             .with_untracked(|ws| ws.iter().any(|w| w.id == id.0))
     }
 
+    /// Whether this tab has a placement saved for the surface, from before a
+    /// reload.
+    #[must_use]
+    pub fn remembers(&self, id: SurfaceId) -> bool {
+        self.remembered.borrow().contains_key(&id.0)
+    }
+
     /// Whether a surface is currently visible on screen (not minimized and on the active workspace).
     /// Follows child popups/anchors up to their root parent window.
     #[must_use]

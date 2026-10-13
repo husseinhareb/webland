@@ -29,6 +29,8 @@ export function lock_keyboard() {
     } catch (e) {}
 }
 export function unlock_keyboard() {
+    // Fullscreen and pointer lock both hold the lock; keep it while either does.
+    if (document.fullscreenElement || document.pointerLockElement) return;
     try {
         if (navigator.keyboard && navigator.keyboard.unlock) {
             navigator.keyboard.unlock();

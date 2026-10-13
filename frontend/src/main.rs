@@ -13,9 +13,9 @@ mod latency;
 mod protocol;
 mod scene;
 
-use desktop::Desktop;
+use desktop::Root;
 
 fn main() {
     console_error_panic_hook::set_once();
-    leptos::mount::mount_to_body(Desktop);
+    leptos::mount::mount_to_body(Root);
 }

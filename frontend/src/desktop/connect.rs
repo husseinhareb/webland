@@ -19,60 +19,9 @@ use super::shell::window_size;
 /// serving the page (see `Trunk.toml`).
 const BACKEND_PATH: &str = "/ws";
 
-/// Also what a refused token looks like: the browser reports a failed upgrade
+/// Also what a lost session looks like: the browser reports a failed upgrade
 /// as a close, with no status to tell the two apart.
-const DISCONNECTED: &str =
-    "disconnected; is the backend running? A first visit needs the #token= link it logs.";
-
-/// The cookie the backend checks every request for (its `auth` module).
-const TOKEN_COOKIE: &str = "webland_token";
-
-/// Take the session token from `#token=` in the page's URL, if it is there.
-///
-/// Kept as a cookie because a cookie is the one credential the browser attaches
-/// to everything by itself: the socket upgrade, `fetch`, and the wallpaper as
-/// an image. `SameSite=Strict` stops another site from having it attached on
-/// its behalf. The fragment is then wiped from the address bar, so the token is
-/// not left on screen.
-pub fn adopt_token() {
-    let Some(window) = web_sys::window() else {
-        return;
-    };
-    let location = window.location();
-    let Some(token) = location
-        .hash()
-        .ok()
-        .and_then(|hash| hash.strip_prefix("#token=").map(str::to_owned))
-    else {
-        return;
-    };
-    // The server makes hex; anything else is not a token, and could smuggle
-    // attributes into the cookie.
-    if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
-        return;
-    }
-    let secure = if location.protocol().is_ok_and(|scheme| scheme == "https:") {
-        "; Secure"
-    } else {
-        ""
-    };
-    if let Some(document) = window
-        .document()
-        .and_then(|document| document.dyn_into::<web_sys::HtmlDocument>().ok())
-    {
-        let _ = document.set_cookie(&format!(
-            "{TOKEN_COOKIE}={token}; Path=/; Max-Age=31536000; SameSite=Strict{secure}"
-        ));
-    }
-    let clean = format!(
-        "{}{}",
-        location.pathname().unwrap_or_default(),
-        location.search().unwrap_or_default()
-    );
-    if let Ok(history) = window.history() {
-        let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&clean));
-    }
-}
+const DISCONNECTED: &str = "disconnected; is the backend running?";
 
 /// The protocol socket's URL, on the same origin as the page.
 ///
@@ -132,7 +81,7 @@ pub fn connect(
         measure_refresh(opened.clone(), Vec::new());
     }));
     follow_keymap(transport.clone(), settings);
-    follow_window(transport.clone());
+    follow_window(transport.clone(), scene.clone());
     // Close and error both land here, often one after the other.
     let waiting = Cell::new(false);
     transport.on_close(Box::new(move || {
@@ -213,10 +162,16 @@ pub fn connect(
         // window as it opens a context menu, so its own menu died the moment it
         // appeared. Read before `scene.handle`, while the scene still holds what
         // it knew before this message.
-        if let ServerMessage::SurfaceCreated(ref created) = message
-            && created.parent.is_none()
-            && !scene.knows(created.id)
-            && let Ok(frame) = encode(&ClientMessage::Focus { id: created.id })
+        let fresh = match message {
+            ServerMessage::SurfaceCreated(ref created)
+                if created.parent.is_none() && !scene.knows(created.id) =>
+            {
+                Some(created.id)
+            }
+            _ => None,
+        };
+        if let Some(id) = fresh
+            && let Ok(frame) = encode(&ClientMessage::Focus { id })
         {
             ack.send(&frame);
         }
@@ -224,6 +179,14 @@ pub fn connect(
         // The ack for this frame comes back through `on_presented` above, once
         // the pixels are actually drawn.
         scene.handle(message);
+        // A new window opens maximized: the compositor configures it at the
+        // whole screen anyway, which floating at the cascade offset leaves
+        // hanging off the bottom. One the tab remembers goes back where it was.
+        if let Some(id) = fresh
+            && !scene.remembers(id)
+        {
+            scene.set_maximized_with_transport(id.0, true, &ack);
+        }
         if is_frame {
             status.set(latency.summary().unwrap_or_default());
         }
@@ -240,9 +203,9 @@ const RETRY_MS: i32 = 2000;
 /// A reload rather than a fresh socket: the scene would keep every window that
 /// closed while the page was away, and a reload rebuilds it from what the
 /// compositor announces, with the layout restored (`scene::remembered`). The
-/// probe is the wallpaper endpoint, which answers 200 or 404 to a page whose
-/// token it takes. A refusal is not retried, since reloading cannot fix the
-/// token, and a 5xx is the page's own proxy reporting the backend down.
+/// probe is the session endpoint: a `401` reloads too, onto the greeter, since a
+/// restarted backend has forgotten every login. A `403` is another origin and is
+/// not retried, and a 5xx is the page's own proxy reporting the backend down.
 fn reload_when_back() {
     let retry = Closure::once_into_js(|| {
         wasm_bindgen_futures::spawn_local(async {
@@ -250,13 +213,13 @@ fn reload_when_back() {
                 return;
             };
             let status =
-                wasm_bindgen_futures::JsFuture::from(window.fetch_with_str("/api/wallpaper"))
+                wasm_bindgen_futures::JsFuture::from(window.fetch_with_str("/api/session"))
                     .await
                     .ok()
                     .and_then(|response| response.dyn_into::<web_sys::Response>().ok())
                     .map(|response| response.status());
             match status {
-                Some(401 | 403) => {}
+                Some(403) => {}
                 Some(code) if code < 500 => {
                     let _ = window.location().reload();
                 }
@@ -271,8 +234,9 @@ fn reload_when_back() {
 }
 
 /// Follow the window: the browser is the display, so its size is the screen
-/// resolution and a resized window is a mode change.
-fn follow_window(transport: Rc<WebSocketTransport>) {
+/// resolution and a resized window is a mode change. Floating windows keep
+/// their size through it; maximized and snapped ones are fitted to the new one.
+fn follow_window(transport: Rc<WebSocketTransport>, scene: Scene) {
     let listener = Closure::<dyn FnMut()>::new(move || {
         if let Some(size) = window_size()
             && let Ok(frame) = encode(&ClientMessage::Resize {
@@ -281,6 +245,12 @@ fn follow_window(transport: Rc<WebSocketTransport>) {
             })
         {
             transport.send(&frame);
+        }
+        let snapped: Vec<_> = scene
+            .windows
+            .with_untracked(|ws| ws.iter().filter_map(|w| Some((w.id, w.snap?))).collect());
+        for (id, zone) in snapped {
+            scene.apply_snap(id, zone, &transport);
         }
     });
     if let Some(window) = web_sys::window() {

@@ -18,7 +18,7 @@ A Wayland compositor that uses a web browser as its screen. Linux applications r
 - **Input that behaves**: clipboard in both directions, the cursor shape the application asks for, pointer lock for games, and the keyboard layout of whoever is sitting at the browser
 - **Sharp on HiDPI screens**: the browser's `devicePixelRatio`, fractional values included, is the output scale
 - **Paced by the browser**: a window gets its next frame only once the browser has drawn the last one, at the refresh rate the browser measured
-- **Locked to a token**: every request, the WebSocket included, needs the session token
+- **Behind a greeter**: nothing answers, the WebSocket included, until you log in with your Linux account
 
 ## How it works
 
@@ -161,7 +161,7 @@ cargo install trunk
 ./run.sh check      # fmt, clippy and tests for both halves, plus a wasm build
 ```
 
-The server prints a `http://127.0.0.1:3030/#token=...` link when it starts. Open it once: the page keeps the token as a cookie and removes it from the address bar, so later visits only need the plain address. The page reaches the protocol socket at `/ws` on its own origin, proxied to the backend, so only one port ever needs to be reachable.
+Open `http://127.0.0.1:3030/` and log in on the greeter with the username and password of the account the server runs as. The page reaches the protocol socket at `/ws` on its own origin, proxied to the backend, so only one port ever needs to be reachable.
 
 The compositor opens its own `wayland-N` socket and prints the name. Start an application with the desktop, or point one at the socket yourself:
 
@@ -190,7 +190,7 @@ If windows are arriving without the zero-copy path, `cargo run --manifest-path b
 
 ## Using it from another machine
 
-Every request has to carry the session token, kept in `$XDG_CONFIG_HOME/webland/token`. Delete that file to revoke access; the next start makes a new token. The cookie is `SameSite=Strict`, so another website cannot drive your desktop through your browser.
+The greeter checks the password through PAM (the `login` service), and only for the user the server runs as. Every refused attempt takes 3 seconds, attempts are heard one at a time, and every third failure in a row locks the greeter: 30 seconds, then a minute, five, and fifteen. A login gets an `HttpOnly`, `SameSite=Strict` session cookie, so another website cannot drive your desktop through your browser. Sessions are kept in memory: restarting the server logs everyone out.
 
 The traffic itself is plain HTTP, and `VideoDecoder` only exists in a secure context, so anywhere beyond localhost needs HTTPS in front. The page works out its socket address from wherever it is served, so any reverse proxy that forwards one port will do. On a tailnet:
 
@@ -230,7 +230,7 @@ cargo run --release --manifest-path backend/Cargo.toml \
 | Path | What lives here |
 |---|---|
 | `backend/crates/webland-compositor` | The compositor: Wayland and XWayland, capture, the VA-API encoder, the launcher's application list |
-| `backend/crates/webland-server` | The binary: event loop, WebSocket transport, token check, tray, notifications, audio, wallpaper |
+| `backend/crates/webland-server` | The binary: event loop, WebSocket transport, greeter login, tray, notifications, audio, wallpaper |
 | `backend/crates/webland-protocol` | The wire format, shared verbatim with the frontend |
 | `backend/crates/webland-core` | Ids, geometry and errors used by both sides |
 | `frontend/` | The desktop: Leptos compiled to WebAssembly with Trunk |

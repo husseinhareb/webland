@@ -5,8 +5,7 @@
 //! is the first transport; nothing here leaks into the message set, so
 //! WebTransport can replace it later.
 //!
-//! Bound to `127.0.0.1` only: from the moment this works it is an
-//! unauthenticated remote desktop, so it stays on loopback until auth exists.
+//! Nothing here answers without a login (see [`crate::auth`]).
 
 #![allow(clippy::missing_errors_doc)]
 
@@ -370,13 +369,13 @@ async fn serve_connection(
 /// `sink`, and everything it sends back, input, and the frame acks that pace
 /// `wl_surface.frame` (Decision 3), is forwarded to the compositor on `client`.
 /// Enabled via the `WEBLAND_WS` env var so it never interferes with the window.
-/// Every request has to carry `token` (see [`crate::auth`]).
+/// Every request but the login has to carry one of `auth`'s sessions.
 pub fn spawn_server(
     listener: std::net::TcpListener,
     sink: FrameSink,
     client: mpsc::UnboundedSender<ClientMessage>,
     bus: Option<String>,
-    token: String,
+    auth: std::sync::Arc<crate::auth::Auth>,
 ) {
     let spawned = std::thread::Builder::new()
         .name("webland-ws".to_owned())
@@ -438,12 +437,25 @@ pub fn spawn_server(
                             .post(crate::wallpaper::post_wallpaper)
                             .delete(crate::wallpaper::delete_wallpaper),
                     )
-                    .layer(DefaultBodyLimit::max(30 * 1024 * 1024))
-                    // Outermost, so nothing is reached without the token.
-                    .layer(axum::middleware::from_fn_with_state(
-                        std::sync::Arc::<str>::from(token),
+                    // Answers only whether the browser is logged in, which
+                    // the session check above it has already decided.
+                    .route(
+                        "/api/session",
+                        get(|| async { axum::http::StatusCode::NO_CONTENT }),
+                    )
+                    // Everything above needs a session; the login is how to
+                    // get one.
+                    .route_layer(axum::middleware::from_fn_with_state(
+                        auth.clone(),
                         crate::auth::require,
                     ))
+                    .route(
+                        "/api/login",
+                        axum::routing::post(crate::auth::login).with_state(auth),
+                    )
+                    .layer(DefaultBodyLimit::max(30 * 1024 * 1024))
+                    // Outermost, so no other page's request reaches anything.
+                    .layer(axum::middleware::from_fn(crate::auth::same_origin_only))
                     .with_state(state);
 
                 let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
@@ -550,21 +562,17 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (client_tx, _client_rx) = mpsc::unbounded_channel();
+        let auth = std::sync::Arc::new(crate::auth::Auth::new().unwrap());
+        let session = auth.open().unwrap();
         // No bus: this test is about the socket, and a tray would only put a
         // watcher on somebody else's session.
-        spawn_server(
-            listener,
-            FrameSink::new(),
-            client_tx,
-            None,
-            String::from("t"),
-        );
+        spawn_server(listener, FrameSink::new(), client_tx, None, auth);
 
         let silent = tokio::net::TcpStream::connect(addr).await.unwrap();
 
         let connected = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            tokio_tungstenite::connect_async(browser(addr, Some("t"))),
+            tokio_tungstenite::connect_async(browser(addr, Some(&session))),
         )
         .await;
         assert!(
@@ -574,22 +582,20 @@ mod tests {
         drop(silent);
     }
 
-    /// A socket upgrade without the token, or with the wrong one, is refused:
-    /// this is what stops any page on any site from opening the desktop.
+    /// A socket upgrade without a session, or with one the server never gave,
+    /// is refused: this is what keeps the desktop behind the greeter.
     #[tokio::test]
-    async fn the_socket_is_refused_without_the_token() {
+    async fn the_socket_is_refused_without_a_session() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (client_tx, _client_rx) = mpsc::unbounded_channel();
-        spawn_server(
-            listener,
-            FrameSink::new(),
-            client_tx,
-            None,
-            String::from("right"),
-        );
+        let auth = std::sync::Arc::new(crate::auth::Auth::new().unwrap());
+        let session = auth.open().unwrap();
+        spawn_server(listener, FrameSink::new(), client_tx, None, auth);
 
-        for cookie in [None, Some("wrong"), Some("righ"), Some("rightt")] {
+        let shorter = &session[1..];
+        let longer = format!("{session}0");
+        for cookie in [None, Some("wrong"), Some(shorter), Some(&longer)] {
             assert!(
                 tokio_tungstenite::connect_async(browser(addr, cookie))
                     .await
@@ -598,23 +604,23 @@ mod tests {
             );
         }
         assert!(
-            tokio_tungstenite::connect_async(browser(addr, Some("right")))
+            tokio_tungstenite::connect_async(browser(addr, Some(&session)))
                 .await
                 .is_ok()
         );
     }
 
-    /// A socket request as the browser makes it, with the token cookie if given.
+    /// A socket request as the browser makes it, with the session cookie if given.
     fn browser(
         addr: std::net::SocketAddr,
-        token: Option<&str>,
+        session: Option<&str>,
     ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
-        if let Some(token) = token {
+        if let Some(session) = session {
             request.headers_mut().insert(
                 "cookie",
-                format!("other=1; {}={token}", crate::auth::COOKIE_NAME)
+                format!("other=1; {}={session}", crate::auth::COOKIE_NAME)
                     .parse()
                     .unwrap(),
             );

@@ -198,6 +198,8 @@ pub struct Webland {
     /// The size to configure toplevels at, as the browser last reported it,
     /// in logical pixels: the browser's device pixels over `scale`.
     size: (i32, i32),
+    /// Whether `size` came from a browser yet, rather than from `WEBLAND_SIZE`.
+    measured: bool,
     /// The browser's `devicePixelRatio`, which is the output's scale.
     scale: f64,
     /// Send the launcher's list on the next pass.
@@ -1921,9 +1923,10 @@ fn drain_client(
         toplevel.send_configure();
     }
 
-    // Reconfigure every toplevel when the browser's window changes size. The
-    // client redraws at the new size and the next capture picks it up, which is
-    // what turns a browser resize into a sharp surface rather than a scaled one.
+    // A browser resize is a monitor changing mode: the output follows it and
+    // windows keep their size, as on any desktop. The browser re-fits the ones
+    // it has maximized or snapped. Only the first report reaches the windows,
+    // which were opened at `WEBLAND_SIZE` for want of anything better.
     if let Some((size, scale)) = resize {
         // Anything outside this is a browser reporting nonsense, not a screen.
         let rescaled = (0.5..=8.0).contains(&scale) && (scale - state.scale).abs() > f64::EPSILON;
@@ -1941,14 +1944,17 @@ fn drain_client(
         if state.size != wanted || rescaled {
             state.size = wanted;
             set_output_mode(&state.output, wanted, state.scale);
-            state.resize_x11();
-            for toplevel in state.xdg_shell_state.toplevel_surfaces() {
-                toplevel.with_pending_state(|pending| {
-                    pending.size = Some(wanted.into());
-                });
-                toplevel.send_configure();
+            if !state.measured {
+                state.resize_x11();
+                for toplevel in state.xdg_shell_state.toplevel_surfaces() {
+                    toplevel.with_pending_state(|pending| {
+                        pending.size = Some(wanted.into());
+                    });
+                    toplevel.send_configure();
+                }
             }
         }
+        state.measured = true;
     }
 
     // Input goes to the surface the browser raised; before it has raised
@@ -2558,6 +2564,7 @@ pub fn run_winit(
         frame_interval: FRAME_INTERVAL,
         focus: None,
         size: configured_size(),
+        measured: false,
         scale: 1.0,
         announce_applications: false,
         server_decorated: HashSet::new(),
@@ -2847,6 +2854,7 @@ pub fn run_headless(
         frame_interval: FRAME_INTERVAL,
         focus: None,
         size: configured_size(),
+        measured: false,
         scale: 1.0,
         announce_applications: false,
         server_decorated: HashSet::new(),

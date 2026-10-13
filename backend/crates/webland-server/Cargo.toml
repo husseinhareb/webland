@@ -22,10 +22,15 @@ webland-compositor.workspace = true
 webland-core.workspace = true
 webland-protocol.workspace = true
 axum = { version = "0.8.9", features = ["ws"] }
+# The greeter checks the user's own password through PAM, as a console login
+# does; `users` names who that is, and `serde` reads the form it is sent in.
+pam = "0.7"
+users = "0.8"
+serde = { version = "1.0.229", features = ["derive"] }
 
 [dev-dependencies]
-# `measure` needs a deadline; the server itself never sleeps.
-tokio = { version = "1.53.1", features = ["time"] }
+# `measure` needs a deadline, and logs in over a bare HTTP request.
+tokio = { version = "1.53.1", features = ["io-util", "time"] }
 
 [lints]
 workspace = true

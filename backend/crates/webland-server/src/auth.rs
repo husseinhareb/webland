@@ -1,98 +1,236 @@
-//! Who may use the desktop: whoever holds the session token.
+//! Who may use the desktop: whoever can log in as the user it runs as.
 //!
-//! Binding to localhost was never the whole answer. A browser opens a
-//! WebSocket to `127.0.0.1` from any page on the internet, and the handshake is
-//! not subject to CORS, so any site the user visited could have driven the
-//! desktop. Every request, the socket upgrade included, now has to carry the
-//! token as a cookie.
+//! The page opens on a greeter, and nothing behind it answers until the
+//! greeter is passed: the socket upgrade and every endpoint but the login need
+//! a session cookie, and only a password PAM accepts gets one. The server runs
+//! as one user, and PAM can only check that user's password without root
+//! anyway (`unix_chkpwd`), so any other name is refused before PAM is asked.
 //!
-//! The page sets that cookie from `#token=` in its own URL. A fragment is never
-//! sent in a request or written to a log.
+//! Guessing is slowed twice over. Attempts are heard one at a time, and every
+//! failure takes the same time, so a wrong name and a wrong password look
+//! alike and a guesser cannot run them in parallel. Every third failure in a
+//! row locks the greeter for longer: 30 seconds, a minute, five, then fifteen.
 //!
-//! The cookie is `SameSite=Strict`, which keeps other sites from having it
-//! attached, but a site is not an origin: cookies ignore the port, so any other
-//! web app on `127.0.0.1` is the same site and would get it. So `Origin`, which
-//! a browser always sends on a socket upgrade and a page cannot forge, is
-//! checked too: a request that has one must come from the host it was
-//! addressed to.
+//! The session cookie is `HttpOnly`, so no script on the page can read it, and
+//! `SameSite=Strict`, which keeps other sites from having it attached. But a
+//! site is not an origin: cookies ignore the port, so any other web app on
+//! `127.0.0.1` is the same site and would get it. So `Origin`, which a browser
+//! always sends on a socket upgrade or a POST and a page cannot forge, is
+//! checked on everything, the login included: a request that has one must come
+//! from the host it was addressed to.
 //!
-//! One token per user, kept in the config directory so a bookmarked link
-//! survives a restart. Deleting the file revokes it; the next start makes a
-//! new one.
+//! Sessions live in memory. Restarting the server restarts the desktop, and
+//! logs everyone out with it.
 
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::io::Read;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use axum::Form;
 use axum::extract::{Request, State};
-use axum::http::HeaderMap;
-use axum::http::StatusCode;
-use axum::http::header::{COOKIE, HOST, ORIGIN};
+use axum::http::header::{COOKIE, HOST, ORIGIN, RETRY_AFTER, SET_COOKIE};
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
-/// The cookie the frontend stores the token in. Kept in step with
-/// `frontend/src/desktop/connect.rs` by hand: it is one string.
-pub const COOKIE_NAME: &str = "webland_token";
+/// The cookie a logged-in browser holds.
+pub const COOKIE_NAME: &str = "webland_session";
 
-/// The token, read from the config directory or made and saved there.
-///
-/// # Errors
-/// When the file can be neither read nor written, or the system has no
-/// randomness to give.
-pub fn load() -> std::io::Result<String> {
-    load_in(&crate::wallpaper::config_dir())
+/// The PAM service: a login, as at the console, so `nologin` and the account's
+/// own rules apply.
+const SERVICE: &str = "login";
+
+/// How long every refused attempt takes, whatever refused it. Longer than PAM's
+/// own failure delay, which is random and would otherwise show through.
+const REFUSAL: Duration = Duration::from_secs(3);
+
+/// Failures in a row before each lockout.
+const STRIKES: u32 = 3;
+
+/// The lockouts, in seconds, the last repeating. Capped so that whoever hammers
+/// the greeter cannot keep the owner out for long either.
+const LOCKOUTS: [u64; 4] = [30, 60, 300, 900];
+
+/// Failures further apart than this start the count over.
+const FORGET: Duration = Duration::from_secs(3600);
+
+/// The desktop's user, its sessions, and the record of failed logins.
+#[derive(Debug)]
+pub struct Auth {
+    user: String,
+    sessions: Mutex<HashSet<String>>,
+    /// Held for the whole of an attempt, which is what makes them one at a time.
+    strikes: tokio::sync::Mutex<Strikes>,
 }
 
-/// [`load`], against a directory of the caller's choosing.
-///
-/// # Errors
-/// As [`load`].
-pub fn load_in(dir: &Path) -> std::io::Result<String> {
-    let path = dir.join("token");
-    if let Ok(saved) = std::fs::read_to_string(&path) {
-        let saved = saved.trim();
-        if !saved.is_empty() {
-            return Ok(saved.to_owned());
+impl Auth {
+    /// For the user this process runs as.
+    ///
+    /// # Errors
+    /// When that user has no name.
+    pub fn new() -> std::io::Result<Self> {
+        let user = users::get_current_username()
+            .and_then(|name| name.into_string().ok())
+            .ok_or_else(|| std::io::Error::other("the current user has no name"))?;
+        Ok(Self {
+            user,
+            sessions: Mutex::default(),
+            strikes: tokio::sync::Mutex::default(),
+        })
+    }
+
+    /// The name the greeter takes.
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
+    /// A new session, and the id its cookie carries.
+    pub(crate) fn open(&self) -> std::io::Result<String> {
+        let mut bytes = [0u8; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let id = bytes.iter().fold(String::new(), |mut hex, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        });
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.clone());
+        Ok(id)
+    }
+
+    fn knows(&self, id: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(id)
+    }
+}
+
+/// Failed logins in a row, and the lockout they have earned.
+#[derive(Debug, Default)]
+struct Strikes {
+    failures: u32,
+    last: Option<Instant>,
+    locked_until: Option<Instant>,
+}
+
+impl Strikes {
+    /// How long until an attempt is heard, if it has to wait.
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        self.locked_until
+            .map(|until| until.saturating_duration_since(now))
+            .filter(|wait| !wait.is_zero())
+    }
+
+    fn failed(&mut self, now: Instant) {
+        if self.last.is_some_and(|last| now - last > FORGET) {
+            self.failures = 0;
+        }
+        self.failures += 1;
+        self.last = Some(now);
+        if self.failures.is_multiple_of(STRIKES) {
+            let tier = (self.failures / STRIKES - 1) as usize;
+            let seconds = LOCKOUTS[tier.min(LOCKOUTS.len() - 1)];
+            self.locked_until = Some(now + Duration::from_secs(seconds));
         }
     }
-    let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    let token = bytes.iter().fold(String::new(), |mut hex, byte| {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    });
-    std::fs::create_dir_all(dir)?;
-    // Owner-only from the moment it exists: the token is the desktop.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)?
-        .write_all(token.as_bytes())?;
-    Ok(token)
 }
 
-/// Middleware: pass the request on if it carries the token, refuse it if not.
-pub async fn require(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
-    if !same_origin(request.headers()) {
-        return StatusCode::FORBIDDEN.into_response();
+/// What the greeter sends.
+#[derive(serde::Deserialize)]
+pub struct Login {
+    username: String,
+    password: String,
+}
+
+/// `POST /api/login`: a session cookie for the right password, `401` for a
+/// wrong one, `429` with `Retry-After` while locked out.
+pub async fn login(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Form(login): Form<Login>,
+) -> Response {
+    let mut strikes = auth.strikes.lock().await;
+    let started = Instant::now();
+    if let Some(wait) = strikes.wait(started) {
+        return locked(wait);
     }
-    if presented(&request).is_some_and(|given| same(given.as_bytes(), token.as_bytes())) {
+    let passed = login.username == auth.user
+        && tokio::task::spawn_blocking(move || check(&login.username, &login.password))
+            .await
+            .unwrap_or(false);
+    if !passed {
+        tokio::time::sleep_until((started + REFUSAL).into()).await;
+        let now = Instant::now();
+        strikes.failed(now);
+        tracing::warn!(failures = strikes.failures, "greeter: login refused");
+        return strikes
+            .wait(now)
+            .map_or_else(|| StatusCode::UNAUTHORIZED.into_response(), locked);
+    }
+    *strikes = Strikes::default();
+    drop(strikes);
+
+    let Ok(id) = auth.open() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    tracing::info!("greeter: logged in");
+    let secure = headers
+        .get(ORIGIN)
+        .is_some_and(|origin| origin.as_bytes().starts_with(b"https://"));
+    let cookie = format!(
+        "{COOKIE_NAME}={id}; Path=/; HttpOnly; SameSite=Strict{}",
+        if secure { "; Secure" } else { "" }
+    );
+    (StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)]).into_response()
+}
+
+/// Whether PAM takes this password for this user. Blocking: PAM's failure delay
+/// is a sleep.
+fn check(user: &str, password: &str) -> bool {
+    let Ok(mut pam) = pam::Authenticator::with_password(SERVICE) else {
+        tracing::error!(service = SERVICE, "could not start PAM");
+        return false;
+    };
+    pam.get_handler().set_credentials(user, password);
+    pam.authenticate().is_ok()
+}
+
+fn locked(wait: Duration) -> Response {
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(RETRY_AFTER, seconds.to_string())],
+    )
+        .into_response()
+}
+
+/// Middleware: pass the request on if it carries a session, refuse it if not.
+pub async fn require(State(auth): State<Arc<Auth>>, request: Request, next: Next) -> Response {
+    if presented(&request).is_some_and(|id| auth.knows(id)) {
         next.run(request).await
     } else {
         StatusCode::UNAUTHORIZED.into_response()
     }
 }
 
+/// Middleware: refuse a request made by a page on another origin.
+pub async fn same_origin_only(request: Request, next: Next) -> Response {
+    if same_origin(request.headers()) {
+        next.run(request).await
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    }
+}
+
 /// Whether the page that made the request is on the host it was sent to.
 ///
-/// No `Origin` is not a browser page, and the token alone decides. Behind a
+/// No `Origin` is not a browser page, and the session alone decides. Behind a
 /// proxy the host the browser addressed is `X-Forwarded-Host` (trunk's proxy
-/// rewrites `Host`); a page cannot set either on a socket upgrade.
+/// rewrites `Host`); a page cannot set either.
 fn same_origin(headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(ORIGIN).and_then(|value| value.to_str().ok()) else {
         return true;
@@ -108,7 +246,7 @@ fn same_origin(headers: &HeaderMap) -> bool {
     from.is_some() && from == addressed
 }
 
-/// The token in the request's cookies, if there is one.
+/// The session id in the request's cookies, if there is one.
 fn presented(request: &Request) -> Option<&str> {
     request
         .headers()
@@ -119,15 +257,11 @@ fn presented(request: &Request) -> Option<&str> {
         .find_map(|pair| pair.trim().strip_prefix(COOKIE_NAME)?.strip_prefix('='))
 }
 
-/// Equal, in time that does not depend on where the first difference is, so
-/// the token cannot be guessed a byte at a time by timing refusals.
-fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{load_in, same, same_origin};
+    use std::time::{Duration, Instant};
+
+    use super::{Strikes, same_origin};
     use axum::http::HeaderMap;
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
@@ -150,7 +284,7 @@ mod tests {
             ("origin", "http://127.0.0.1:9001"),
             ("host", "127.0.0.1:9001"),
         ])));
-        // Not a browser page: the token decides.
+        // Not a browser page: the session decides.
         assert!(same_origin(&headers(&[("host", "127.0.0.1:9001")])));
         // Another site, including another name for the same machine.
         assert!(!same_origin(&headers(&[
@@ -167,25 +301,28 @@ mod tests {
         ])));
     }
 
+    /// Every third failure locks, each lockout longer up to the cap, and a
+    /// failure long after the last starts the count over.
     #[test]
-    fn token_is_made_once_and_kept() {
-        let dir = std::env::temp_dir().join(format!("webland-auth-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let first = load_in(&dir).unwrap();
-        assert_eq!(first.len(), 64);
-        assert_eq!(load_in(&dir).unwrap(), first);
-        let mode = std::os::unix::fs::PermissionsExt::mode(
-            &std::fs::metadata(dir.join("token")).unwrap().permissions(),
-        );
-        assert_eq!(mode & 0o777, 0o600);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
+    fn lockouts_grow_and_are_forgotten() {
+        let start = Instant::now();
+        let mut strikes = Strikes::default();
+        let mut lockouts = Vec::new();
+        for n in 1..=18 {
+            let now = start + Duration::from_secs(n);
+            strikes.failed(now);
+            lockouts.push(strikes.wait(now).map(|wait| wait.as_secs()));
+            strikes.locked_until = None;
+        }
+        #[rustfmt::skip]
+        assert_eq!(lockouts, [
+            None, None, Some(30), None, None, Some(60), None, None, Some(300),
+            None, None, Some(900), None, None, Some(900), None, None, Some(900),
+        ]);
 
-    #[test]
-    fn comparison_is_exact() {
-        assert!(same(b"abc", b"abc"));
-        assert!(!same(b"abc", b"abd"));
-        assert!(!same(b"abc", b"abcd"));
-        assert!(!same(b"", b"a"));
+        let later = start + Duration::from_secs(18) + super::FORGET + Duration::from_secs(1);
+        strikes.failed(later);
+        assert_eq!(strikes.failures, 1);
+        assert_eq!(strikes.wait(later), None);
     }
 }

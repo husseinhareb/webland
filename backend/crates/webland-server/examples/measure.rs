@@ -10,7 +10,7 @@
 //!
 //! ```sh
 //! WEBLAND_SPAWN=kitty ./scripts/dev.sh &
-//! cargo run --manifest-path backend/Cargo.toml -p webland-server --example measure -- 10
+//! WEBLAND_PASSWORD=... cargo run --manifest-path backend/Cargo.toml -p webland-server --example measure -- 10
 //! ```
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -38,6 +38,55 @@ impl Surface {
     }
 }
 
+/// Log in as `$USER` with `$WEBLAND_PASSWORD`, and return the session cookie.
+async fn log_in(host: &str) -> Result<String, Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let user = std::env::var("USER")?;
+    let password =
+        std::env::var("WEBLAND_PASSWORD").map_err(|_| "set WEBLAND_PASSWORD to log in")?;
+    let form = |value: &str| -> String {
+        value
+            .bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() {
+                    char::from(byte).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect()
+    };
+    let body = format!("username={}&password={}", form(&user), form(&password));
+    let mut stream = tokio::net::TcpStream::connect(host).await?;
+    stream
+        .write_all(
+            format!(
+                "POST /api/login HTTP/1.1\r\nHost: {host}\r\n\
+                 Content-Type: application/x-www-form-urlencoded\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await?;
+    reply
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("set-cookie").then(|| {
+                value
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            })
+        })
+        .ok_or_else(|| format!("login refused: {}", reply.lines().next().unwrap_or("")).into())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let seconds: u64 = std::env::args()
@@ -46,16 +95,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(10);
     let url = std::env::var("WEBLAND_WS_URL").unwrap_or_else(|_| "ws://127.0.0.1:9001".to_string());
 
-    // The server's token, from where it keeps it, presented as the browser does.
-    let config = std::env::var("XDG_CONFIG_HOME").map_or_else(
-        |_| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"),
-        std::path::PathBuf::from,
-    );
-    let token = std::fs::read_to_string(config.join("webland/token"))?;
+    // Logged in as the greeter does, and the session presented as the browser
+    // does.
     let mut request = url.into_client_request()?;
-    request
-        .headers_mut()
-        .insert("cookie", format!("webland_token={}", token.trim()).parse()?);
+    let host = request
+        .uri()
+        .authority()
+        .ok_or("no host in the url")?
+        .to_string();
+    let session = log_in(&host).await?;
+    request.headers_mut().insert("cookie", session.parse()?);
     let (mut socket, _) = tokio_tungstenite::connect_async(request).await?;
     socket
         .send(Message::Binary(encode(&ClientMessage::RequestKeyframe)?))

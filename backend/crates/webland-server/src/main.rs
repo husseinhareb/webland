@@ -35,11 +35,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|value| value.parse::<std::net::SocketAddr>().ok())
     {
-        let token = auth::load()?;
-        // The page is served on its own port (trunk's, by default), and the
-        // token travels in the fragment, so it never reaches a request line.
+        let auth = std::sync::Arc::new(auth::Auth::new()?);
+        // The page is served on its own port (trunk's, by default).
         let page = std::env::var("WEBLAND_PORT").unwrap_or_else(|_| String::from("3030"));
-        tracing::info!("open http://127.0.0.1:{page}/#token={token}");
+        tracing::info!(
+            "open http://127.0.0.1:{page}/ and log in as {}",
+            auth.user()
+        );
         let sink = transport::FrameSink::new();
         let (client_tx, mut client_rx) = tokio::sync::mpsc::unbounded_channel();
         transport::spawn_server(
@@ -47,7 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             sink.clone(),
             client_tx,
             bus.as_ref().map(|bus| bus.address().to_owned()),
-            token,
+            auth,
         );
 
         let on_frame = Box::new(move |message| sink.emit(message)) as Box<dyn Fn(_)>;

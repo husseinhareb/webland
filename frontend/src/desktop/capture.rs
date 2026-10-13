@@ -45,6 +45,13 @@ pub fn watch(scene: StoredValue<Scene, LocalStorage>) {
     on_document("fullscreenchange", move || {
         let is_fullscreen = document().and_then(|d| d.fullscreen_element()).is_some();
         fullscreen.set(is_fullscreen);
+        // With the keyboard locked, Chromium sends Escape to the page and
+        // leaves fullscreen only on a held Escape.
+        if is_fullscreen {
+            lock_keyboard();
+        } else {
+            unlock_keyboard();
+        }
     });
 }
 

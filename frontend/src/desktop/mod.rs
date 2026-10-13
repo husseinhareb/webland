@@ -12,6 +12,7 @@ mod capture;
 mod chrome;
 mod connect;
 mod drag;
+mod greeter;
 mod launcher;
 mod marquee;
 mod menu;
@@ -27,4 +28,4 @@ mod titlebar;
 mod wallpaper;
 mod window;
 
-pub use shell::Desktop;
+pub use greeter::Root;
