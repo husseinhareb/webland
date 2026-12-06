@@ -26,7 +26,7 @@ module_name_repetitions = "allow"
 webland-protocol = { path = "../backend/crates/webland-protocol" }
 webland-core = { path = "../backend/crates/webland-core" }
 
-leptos = { version = "0.7", features = ["csr"] }
+leptos = { version = "0.8", features = ["csr"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
