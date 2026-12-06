@@ -555,9 +555,9 @@ pub(crate) mod tests {
     fn a_pixmap_becomes_a_png_with_the_channels_in_the_right_order() {
         // One opaque red pixel, in SNI's order.
         let encoded = png(1, 1, &[0xff, 0xff, 0x00, 0x00]).expect("one pixel encodes");
-        let decoder = ::png::Decoder::new(encoded.as_slice());
+        let decoder = ::png::Decoder::new(std::io::Cursor::new(encoded.as_slice()));
         let mut reader = decoder.read_info().expect("valid png");
-        let mut pixels = vec![0; reader.output_buffer_size()];
+        let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
         let info = reader.next_frame(&mut pixels).expect("one frame");
         assert_eq!((info.width, info.height), (1, 1));
         assert_eq!(&pixels[..4], &[0xff, 0x00, 0x00, 0xff]);

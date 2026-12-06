@@ -5,10 +5,21 @@ updates:
     directory: /backend
     schedule:
       interval: weekly
+    ignore:
+      # 3.0.0 is a tombstone release: its lib.rs is a compile_error, the
+      # maintainers having stopped development.
+      - dependency-name: bincode
+        versions: [">=2"]
+      # 0.8 depends on pam-sys 1.0 alpha, whose build script panics in clang-sys.
+      - dependency-name: pam
+        versions: [">=0.8"]
   - package-ecosystem: cargo
     directory: /frontend
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: bincode
+        versions: [">=2"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
