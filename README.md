@@ -249,8 +249,6 @@ cargo run --release --manifest-path backend/Cargo.toml \
 | `frontend/` | The desktop: Leptos compiled to WebAssembly with Trunk |
 | `shared/protocol/` | The protocol described without reference to any language |
 
-[docs/architecture.md](docs/architecture.md) explains how the pieces fit and why they were chosen.
-
 ## Status
 
 Webland is a working desktop and still young. Things to know before relying on it:
