@@ -2976,7 +2976,7 @@ name = "webland-protocol"
 version = "0.0.0"
 dependencies = [
  "bincode",
- "miniz_oxide 0.8.9",
+ "miniz_oxide 0.9.1",
  "serde",
  "thiserror 2.0.20",
  "webland-core",
