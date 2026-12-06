@@ -40,15 +40,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use webland_core::{Rect, Size, SurfaceId};
 use webland_protocol::{
-    Anchor, ClientMessage, Codec, InputEvent, Press, ServerMessage, SurfaceCreated, SurfaceFrame,
-    WindowRequest,
+    Anchor, ClientMessage, ClipboardData, Codec, InputEvent, Press, ServerMessage, SurfaceCreated,
+    SurfaceFrame, WindowRequest,
 };
 
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::gbm::GbmDevice;
 pub mod apps;
+mod clipboard;
 mod cursors;
 pub mod encode;
+mod screencopy;
 pub mod spawn;
 mod xwayland;
 
@@ -73,7 +75,8 @@ use smithay::backend::renderer::{
 use smithay::backend::winit::{self, WinitEvent};
 use smithay::input::keyboard::{FilterResult, KeyboardHandle, XkbConfig};
 use smithay::desktop::{
-    PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, find_popup_root_surface,
+    LayerSurface, PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab,
+    WindowSurfaceType, find_popup_root_surface, layer_map_for_output,
 };
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, Focus, MotionEvent, PointerHandle,
@@ -102,14 +105,12 @@ use smithay::wayland::compositor::{
 use smithay::wayland::dmabuf::{
     DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf,
 };
-use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
-    request_data_device_client_selection, set_data_device_focus, set_data_device_selection,
+    set_data_device_focus,
 };
 use smithay::wayland::selection::primary_selection::{
-    request_primary_client_selection, set_primary_focus, set_primary_selection,
-    PrimarySelectionHandler, PrimarySelectionState,
+    set_primary_focus, PrimarySelectionHandler, PrimarySelectionState,
 };
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
@@ -127,17 +128,22 @@ use smithay::wayland::pointer_constraints::{
     PointerConstraint, PointerConstraintsHandler, PointerConstraintsState, with_pointer_constraint,
 };
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
-use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::calloop::{EventLoop, LoopHandle};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{Interest, Mode as Trigger, PostAction};
 pub use smithay::reexports::calloop::ping::{PingSource, make_ping};
-use smithay::wayland::output::OutputHandler;
+use smithay::wayland::output::{OutputHandler, OutputManagerState};
+use smithay::wayland::shell::wlr_layer::{
+    Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData, WlrLayerShellHandler,
+    WlrLayerShellState,
+};
+use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::wayland::shm::{ShmHandler, ShmState, with_buffer_contents};
 use smithay::wayland::xwayland_shell::XWaylandShellState;
 use smithay::xwayland::{X11Surface, X11Wm, XWaylandClientData};
 use smithay::{
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
-    delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
+    delegate_fractional_scale, delegate_layer_shell, delegate_output, delegate_pointer_constraints,
     delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
     delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell, delegate_xwayland_shell,
 };
@@ -172,6 +178,14 @@ pub struct Webland {
     pointer_location: Point<f64, Logical>,
     /// The browser's window, told to clients as a monitor. See [`browser_output`].
     output: Output,
+    /// The desktop the browser shows, in logical pixels: the output's size.
+    /// Not `size`, which is what a new window opens at.
+    screen: (i32, i32),
+    /// Surfaces drawn over the desktop rather than in a window: slurp's
+    /// selection, a launcher. Laid out on `output` by smithay's `LayerMap`.
+    layer_shell_state: WlrLayerShellState,
+    /// grim's captures, waiting on the browser for the picture.
+    screencopy: screencopy::Screencopy,
     /// The `xwayland_shell_v1` global, which is how `XWayland` tells the
     /// compositor that a `wl_surface` is the one an X window draws into.
     xwayland_shell_state: XWaylandShellState,
@@ -198,6 +212,11 @@ pub struct Webland {
     /// The size to configure toplevels at, as the browser last reported it,
     /// in logical pixels: the browser's device pixels over `scale`.
     size: (i32, i32),
+    /// What the browser maximizes a window to, in logical pixels: a client
+    /// that draws its own titlebar, and one the shell frames. A new window
+    /// opens at one of these.
+    maximized: (i32, i32),
+    framed: (i32, i32),
     /// Whether `size` came from a browser yet, rather than from `WEBLAND_SIZE`.
     measured: bool,
     /// The browser's `devicePixelRatio`, which is the output's scale.
@@ -220,12 +239,15 @@ pub struct Webland {
     /// Needed to hand the seat a selection the browser owns.
     dh: DisplayHandle,
     /// The browser's clipboard, which is what clients are given when they paste.
-    clipboard: String,
-    /// Text copied by a client, on its way to the browser. A pipe read cannot
+    clipboard: ClipboardData,
+    /// Something a client copied, on its way to the browser. A pipe read cannot
     /// happen inline (the client writes when it feels like it) so the read
     /// runs on a thread and the answer arrives here.
-    copied: std::sync::mpsc::Sender<String>,
-    pastes: std::sync::mpsc::Receiver<String>,
+    copied: std::sync::mpsc::Sender<ClipboardData>,
+    pastes: std::sync::mpsc::Receiver<ClipboardData>,
+    /// The compositor's own event loop, which X11 selection transfers and the
+    /// deferred selection reads are run on.
+    loop_handle: LoopHandle<'static, Webland>,
     /// What the pointer currently looks like, as a CSS cursor keyword.
     cursor: String,
     /// Tell the browser about the cursor on the next pass.
@@ -266,6 +288,71 @@ impl CompositorHandler for Webland {
         // A popup counts as mapped on its first commit, and a grab taken
         // against one that is not mapped yet is refused.
         self.popup_manager.commit(surface);
+        // A layer surface is configured once its first commit has said what it
+        // wants, its anchors and its size, and laid out again on every one
+        // after, in case that changed.
+        let mut layers = layer_map_for_output(&self.output);
+        if let Some(layer) = layers
+            .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+            .cloned()
+        {
+            layers.arrange();
+            let configured = smithay::wayland::compositor::with_states(surface, |states| {
+                states
+                    .data_map
+                    .get::<LayerSurfaceData>()
+                    .and_then(|data| Some(data.lock().ok()?.initial_configure_sent))
+            });
+            if configured == Some(false) {
+                layer.layer_surface().send_configure();
+            }
+        }
+        drop(layers);
+        if let Some(toplevel) = self
+            .xdg_shell_state
+            .toplevel_surfaces()
+            .iter()
+            .find(|toplevel| toplevel.wl_surface() == surface)
+            && !toplevel.is_initial_configure_sent()
+        {
+            self.open(toplevel);
+        }
+    }
+}
+
+impl WlrLayerShellHandler for Webland {
+    fn shell_state(&mut self) -> &mut WlrLayerShellState {
+        &mut self.layer_shell_state
+    }
+
+    /// Mapped now and configured on its first commit (see `commit`), which is
+    /// when its anchors and size are known. Whatever output it named, there
+    /// is only the one.
+    fn new_layer_surface(
+        &mut self,
+        surface: WlrLayerSurface,
+        _output: Option<WlOutput>,
+        _layer: Layer,
+        namespace: String,
+    ) {
+        self.output.enter(surface.wl_surface());
+        tell_scale(surface.wl_surface(), self.scale);
+        if let Err(err) =
+            layer_map_for_output(&self.output).map_layer(&LayerSurface::new(surface, namespace))
+        {
+            tracing::warn!(%err, "could not map a layer surface");
+        }
+    }
+
+    fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        let mut layers = layer_map_for_output(&self.output);
+        let layer = layers
+            .layers()
+            .find(|layer| *layer.layer_surface() == surface)
+            .cloned();
+        if let Some(layer) = layer {
+            layers.unmap_layer(&layer);
+        }
     }
 }
 
@@ -278,14 +365,12 @@ impl XdgShellHandler for Webland {
         // Headless has no output, so clients have no size to render at and pick
         // a small default. Tell them the browser's, which `ClientMessage::Resize`
         // keeps current; `WEBLAND_SIZE` is only the value before one arrives.
-        let (width, height) = self.size;
-        tracing::info!(width, height, "new xdg toplevel mapped");
+        tracing::info!("new xdg toplevel");
         // Without this a client knows the output exists but not that it is on
         // it, which is the half of the answer GTK reads the scale from.
         self.output.enter(surface.wl_surface());
         tell_scale(surface.wl_surface(), self.scale);
         surface.with_pending_state(|state| {
-            state.size = Some((width, height).into());
             state.states.set(xdg_toplevel::State::Activated);
             // Tiled on all four edges, which is a lie about the layout told for
             // its side effect: a self-decorating client drops its drop shadow
@@ -303,7 +388,8 @@ impl XdgShellHandler for Webland {
                 state.states.set(edge);
             }
         });
-        surface.send_configure();
+        // Configured on its first commit (see `commit`), once it has said
+        // whether it is a dialog and who draws its titlebar.
     }
 
     /// A menu, a tooltip, a combobox list: a surface the client places itself,
@@ -464,10 +550,33 @@ impl Webland {
         !self.server_decorated.contains(&surface.id())
     }
 
-    /// Tell a toplevel the compositor is drawing its decorations.
+    /// Tell a toplevel the compositor is drawing its decorations. Before its
+    /// first commit this rides along with the initial configure instead.
     fn decorate_server_side(toplevel: &ToplevelSurface) {
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(DecorationMode::ServerSide);
+        });
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_configure();
+        }
+    }
+
+    /// Configure a window the browser has not placed yet: maximized, as the
+    /// browser will maximize it on sight, so the client draws once at the
+    /// size it keeps. A dialog or a fixed-size window opens at `size`.
+    fn open(&self, toplevel: &ToplevelSurface) {
+        let surface = toplevel.wl_surface();
+        let floating = floats(self, surface);
+        let size = match (floating, self.decorates_itself(surface)) {
+            (true, _) => self.size,
+            (false, true) => self.maximized,
+            (false, false) => self.framed,
+        };
+        toplevel.with_pending_state(|pending| {
+            pending.size = Some(size.into());
+            if !floating {
+                pending.states.set(xdg_toplevel::State::Maximized);
+            }
         });
         toplevel.send_configure();
     }
@@ -574,108 +683,6 @@ impl PointerConstraintsHandler for Webland {
         location: Point<f64, Logical>,
     ) {
         self.pointer_location = location;
-    }
-}
-
-/// Text the clipboard is asked for in, best first. Anything else, an image, a
-/// list of files, is a copy the browser has no way to take, and is left alone.
-const TEXT_MIMES: [&str; 6] = [
-    "text/plain;charset=utf-8",
-    "text/plain",
-    "UTF8_STRING",
-    "STRING",
-    "TEXT",
-    "text/plain;charset=UTF-8",
-];
-
-/// The most that will be read out of one copy. A clipboard is not a file
-/// transfer, and the whole of it crosses the socket as one message.
-const MAX_CLIPBOARD: u64 = 1024 * 1024;
-
-/// The best of what a client is offering, or nothing when none of it is text.
-///
-/// Order matters: a client that offers both `text/plain` and the utf-8 spelling
-/// means the same bytes either way, but one that offers both and means different
-/// encodings is answering in whichever was asked for, so ask for the one whose
-/// encoding is not a guess.
-fn preferred_mime(offered: &[String]) -> Option<&'static str> {
-    TEXT_MIMES
-        .into_iter()
-        .find(|wanted| offered.iter().any(|have| have == wanted))
-}
-
-impl SelectionHandler for Webland {
-    type SelectionUserData = ();
-
-    /// A client copied something. Read it, so the browser can have it too.
-    ///
-    /// The client writes into a pipe whenever it gets round to it, so the read
-    /// happens on a thread of its own; blocking the compositor on an
-    /// application's copy would stop every window on the desktop.
-    fn new_selection(
-        &mut self,
-        ty: SelectionTarget,
-        source: Option<SelectionSource>,
-        seat: Seat<Self>,
-    ) {
-        if ty != SelectionTarget::Clipboard && ty != SelectionTarget::Primary {
-            return;
-        }
-        let Some(source) = source else { return };
-        let Some(mime) = preferred_mime(&source.mime_types()) else {
-            return;
-        };
-        let Ok((reader, writer)) = std::io::pipe() else {
-            return;
-        };
-        let res = match ty {
-            SelectionTarget::Clipboard => {
-                request_data_device_client_selection::<Self>(&seat, mime.to_string(), writer.into())
-                    .is_ok()
-            }
-            SelectionTarget::Primary => {
-                request_primary_client_selection::<Self>(&seat, mime.to_string(), writer.into())
-                    .is_ok()
-            }
-        };
-        if !res {
-            return;
-        }
-        let copied = self.copied.clone();
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            if std::io::Read::read_to_string(
-                &mut std::io::Read::take(reader, MAX_CLIPBOARD),
-                &mut text,
-            )
-            .is_ok()
-            {
-                let _ = copied.send(text);
-            }
-        });
-    }
-
-    /// A client is pasting: hand it whatever the browser last had.
-    ///
-    /// On a thread for the same reason as the read; a client that asks for the
-    /// selection and then does not read the pipe would otherwise block the
-    /// compositor once the text outgrew the pipe's buffer.
-    fn send_selection(
-        &mut self,
-        ty: SelectionTarget,
-        _mime_type: String,
-        fd: std::os::fd::OwnedFd,
-        _seat: Seat<Self>,
-        (): &Self::SelectionUserData,
-    ) {
-        if ty != SelectionTarget::Clipboard && ty != SelectionTarget::Primary {
-            return;
-        }
-        let text = self.clipboard.clone();
-        std::thread::spawn(move || {
-            let mut pipe = std::fs::File::from(fd);
-            let _ = std::io::Write::write_all(&mut pipe, text.as_bytes());
-        });
     }
 }
 
@@ -797,6 +804,15 @@ fn inject_input(
     time: u32,
 ) {
     let serial = SERIAL_COUNTER.next_serial();
+    // X picks the window a pointer event goes to by its own stacking, not by
+    // the surface it arrived on: see [`Webland::raise_x11`].
+    if matches!(
+        event,
+        InputEvent::PointerMotion { .. } | InputEvent::PointerScroll { .. }
+    ) && pointer.current_focus().as_ref() != Some(surface)
+    {
+        state.raise_x11(surface);
+    }
     match event {
         InputEvent::PointerMotion { position, .. } => {
             // The browser points at a pixel of the image it was sent; the client
@@ -1075,8 +1091,8 @@ impl FrameClock {
         self.sent.clear();
     }
 
-    /// Whether to fire frame callbacks this iteration.
-    fn should_tick(&mut self, now: std::time::Instant) -> bool {
+    /// Whether the browser has room for another frame of this surface.
+    fn has_room(&mut self, now: std::time::Instant) -> bool {
         while self
             .sent
             .front()
@@ -1085,7 +1101,13 @@ impl FrameClock {
             self.sent.pop_front();
         }
         #[allow(clippy::cast_sign_loss)]
-        if self.sent.len() < self.ceiling as usize {
+        let ceiling = self.ceiling as usize;
+        self.sent.len() < ceiling
+    }
+
+    /// Whether to fire frame callbacks this iteration.
+    fn should_tick(&mut self, now: std::time::Instant) -> bool {
+        if self.has_room(now) {
             self.last_tick = now;
             return true;
         }
@@ -1315,6 +1337,24 @@ fn surface_app_id(state: &Webland, surface: &WlSurface) -> Option<String> {
     })
 }
 
+/// Whether a window opens at its own size rather than maximized: a dialog,
+/// which names the window it belongs to, or one that cannot be resized, its
+/// smallest size being its largest.
+fn floats(state: &Webland, surface: &WlSurface) -> bool {
+    if let Some(window) = state.x11_for(surface) {
+        return xwayland::floats(window);
+    }
+    smithay::wayland::compositor::with_states(surface, |states| {
+        let dialog = states
+            .data_map
+            .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+            .is_some_and(|data| data.lock().is_ok_and(|data| data.parent.is_some()));
+        let mut cached = states.cached_state.get::<SurfaceCachedState>();
+        let limits = cached.current();
+        dialog || (limits.min_size.w > 0 && limits.min_size == limits.max_size)
+    })
+}
+
 fn surface_title(state: &Webland, surface: &WlSurface) -> Option<String> {
     if let Some(window) = state.x11_for(surface) {
         let title = window.title();
@@ -1410,19 +1450,83 @@ fn popup_anchor(
     known: &HashMap<ObjectId, Tracked>,
     surface: &WlSurface,
 ) -> Option<Anchor> {
-    let popup = state
-        .popups
-        .iter()
-        .find(|popup| popup.wl_surface().id() == surface.id())?;
-    let parent = known.get(&popup.get_parent_surface()?.id())?.id;
-    let geometry = popup.with_pending_state(|state| state.geometry);
     // In the browser's device pixels, which is what it places windows in.
     #[allow(clippy::cast_possible_truncation)]
     let device = |logical: i32| (f64::from(logical) * state.scale).round() as i32;
+    let Some(popup) = state
+        .popups
+        .iter()
+        .find(|popup| popup.wl_surface().id() == surface.id())
+    else {
+        return x11_menu_anchor(state, known, surface, device);
+    };
+    let parent = known.get(&popup.get_parent_surface()?.id())?.id;
+    let geometry = popup.with_pending_state(|state| state.geometry);
     Some(Anchor {
         parent,
         x: device(geometry.loc.x),
         y: device(geometry.loc.y),
+    })
+}
+
+/// The window a dialog belongs to, if the browser knows it.
+fn transient_parent(
+    state: &Webland,
+    known: &HashMap<ObjectId, Tracked>,
+    surface: &WlSurface,
+) -> Option<SurfaceId> {
+    let parent = if let Some(window) = state.x11_for(surface) {
+        let parent = window.is_transient_for()?;
+        state
+            .x11
+            .iter()
+            .find(|w| w.window_id() == parent)?
+            .wl_surface()?
+    } else {
+        smithay::wayland::compositor::with_states(surface, |states| {
+            states
+                .data_map
+                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()?
+                .lock()
+                .ok()?
+                .parent
+                .clone()
+        })?
+    };
+    known.get(&parent.id()).map(|tracked| tracked.id)
+}
+
+/// Where an X menu hangs: an override-redirect window, which X places on the
+/// screen itself. Every X window sits at the origin (see `x11_rect`), so its
+/// position on the screen is its offset into the window it opened from: the
+/// one it is transient for, or else the focused X window, or else any.
+fn x11_menu_anchor(
+    state: &Webland,
+    known: &HashMap<ObjectId, Tracked>,
+    surface: &WlSurface,
+    device: impl Fn(i32) -> i32,
+) -> Option<Anchor> {
+    let menu = state
+        .x11_for(surface)
+        .filter(|window| window.is_override_redirect())?;
+    let tracked = |window: &X11Surface| known.get(&window.wl_surface()?.id()).map(|t| t.id);
+    let windows = || {
+        state
+            .x11
+            .iter()
+            .filter(|window| !window.is_override_redirect())
+            .filter_map(|window| Some((window, tracked(window)?)))
+    };
+    let parent = windows()
+        .find(|(window, _)| Some(window.window_id()) == menu.is_transient_for())
+        .or_else(|| windows().find(|&(_, id)| Some(id) == state.focus))
+        .or_else(|| windows().next())?
+        .1;
+    let at = menu.geometry().loc;
+    Some(Anchor {
+        parent,
+        x: device(at.x),
+        y: device(at.y),
     })
 }
 
@@ -1764,6 +1868,7 @@ fn drain_client(
     let mut resize = None;
     let mut closing = Vec::new();
     let mut launching = Vec::new();
+    let mut running = Vec::new();
     let mut maximizing = Vec::new();
     let mut sizing = Vec::new();
     while let Some(message) = poll() {
@@ -1791,25 +1896,11 @@ fn drain_client(
                 state.announce_cursor = true;
                 state.announce_cursors = true;
             }
-            ClientMessage::Clipboard { text } => {
-                // Handled here, in the drain, rather than with the input below:
-                // the paste keystroke is in this same batch and is injected
-                // after it, so the client asks for the selection only once the
-                // selection is the one the user meant.
-                state.clipboard = text;
-                set_data_device_selection(
-                    &state.dh.clone(),
-                    &state.seat.clone(),
-                    TEXT_MIMES.iter().map(|mime| (*mime).to_string()).collect(),
-                    (),
-                );
-                set_primary_selection(
-                    &state.dh.clone(),
-                    &state.seat.clone(),
-                    TEXT_MIMES.iter().map(|mime| (*mime).to_string()).collect(),
-                    (),
-                );
-            }
+            // Handled here, in the drain, rather than with the input below:
+            // the paste keystroke is in this same batch and is injected after
+            // it, so the client asks for the selection only once the selection
+            // is the one the user meant.
+            ClientMessage::Clipboard { data } => state.set_browser_clipboard(data),
             ClientMessage::Focus { id } => {
                 // Clicking a menu raises it in the browser and leaves the seat
                 // where it was: see [`is_menu`].
@@ -1818,7 +1909,21 @@ fn drain_client(
                     focus_changed = true;
                 }
             }
-            ClientMessage::Resize { size, scale } => resize = Some((size, scale)),
+            ClientMessage::Resize {
+                size,
+                scale,
+                screen,
+                maximized,
+                framed,
+            } => resize = Some((size, scale, screen, maximized, framed)),
+            ClientMessage::Screenshot {
+                width,
+                height,
+                pixels,
+            } => match webland_protocol::inflate(&pixels) {
+                Ok(rgba) => state.screencopy.fulfill(width, height, &rgba),
+                Err(err) => tracing::warn!(%err, "unreadable screenshot"),
+            },
             // Outside 30 to 360 Hz is a measurement gone wrong, not a screen.
             ClientMessage::RefreshRate { millihertz }
                 if (30_000..=360_000).contains(&millihertz) =>
@@ -1829,6 +1934,7 @@ fn drain_client(
             }
             ClientMessage::CloseSurface { id } => closing.push(id),
             ClientMessage::Launch { id } => launching.push(id),
+            ClientMessage::Run { command } => running.push(command),
             ClientMessage::SetMaximized { id, size } => maximizing.push((id, size)),
             ClientMessage::SetSize { id, size } => sizing.push((id, size)),
             // Applied in the drain, ahead of this batch's keys, so a key typed
@@ -1867,6 +1973,9 @@ fn drain_client(
 
     for id in launching {
         applications.launch(id, env);
+    }
+    for command in running {
+        apps::run(&command, env);
     }
 
     for id in closing {
@@ -1927,7 +2036,7 @@ fn drain_client(
     // windows keep their size, as on any desktop. The browser re-fits the ones
     // it has maximized or snapped. Only the first report reaches the windows,
     // which were opened at `WEBLAND_SIZE` for want of anything better.
-    if let Some((size, scale)) = resize {
+    if let Some((size, scale, screen, maximized, framed)) = resize {
         // Anything outside this is a browser reporting nonsense, not a screen.
         let rescaled = (0.5..=8.0).contains(&scale) && (scale - state.scale).abs() > f64::EPSILON;
         if rescaled {
@@ -1940,17 +2049,21 @@ fn drain_client(
                 tell_scale(&surface, scale);
             }
         }
+        let screen = state.logical(screen);
+        if state.screen != screen || rescaled {
+            state.screen = screen;
+            set_output_mode(&state.output, screen, state.scale);
+            layer_map_for_output(&state.output).arrange();
+        }
+        state.maximized = state.logical(maximized);
+        state.framed = state.logical(framed);
         let wanted = state.logical(size);
         if state.size != wanted || rescaled {
             state.size = wanted;
-            set_output_mode(&state.output, wanted, state.scale);
             if !state.measured {
                 state.resize_x11();
                 for toplevel in state.xdg_shell_state.toplevel_surfaces() {
-                    toplevel.with_pending_state(|pending| {
-                        pending.size = Some(wanted.into());
-                    });
-                    toplevel.send_configure();
+                    state.open(toplevel);
                 }
             }
         }
@@ -2062,6 +2175,8 @@ struct Tracked {
     /// Where a popup was last said to hang. A menu the client repositions keeps
     /// its size, so a size change alone would not notice one moving.
     anchor: Option<Anchor>,
+    /// Where a layer surface was last said to sit, likewise.
+    overlay: Option<(i32, i32)>,
     /// Whether the surface has an active pointer lock constraint.
     locked: bool,
 }
@@ -2079,18 +2194,21 @@ fn stream_dirty(
     known: &mut HashMap<ObjectId, Tracked>,
     next_surface_id: &mut u64,
 ) {
+    state.screencopy.expire();
     let Some(emit) = on_frame else {
         return;
     };
+    if std::mem::take(&mut state.screencopy.ask) {
+        emit(ServerMessage::Screenshot);
+    }
     let keyframe = std::mem::take(&mut state.keyframe);
     if std::mem::take(&mut state.announce_applications) {
         emit(ServerMessage::Applications(applications.listing()));
     }
     // Anything a client copied since the last pass. The browser puts it on the
     // real clipboard, which is what makes a copy here paste anywhere else.
-    while let Ok(text) = state.pastes.try_recv() {
-        state.clipboard.clone_from(&text);
-        emit(ServerMessage::Clipboard { text });
+    while let Ok(data) = state.pastes.try_recv() {
+        emit(ServerMessage::Clipboard { data });
     }
     if std::mem::take(&mut state.announce_cursors) {
         let shapes = cursors::theme();
@@ -2129,6 +2247,8 @@ fn stream_dirty(
         // parent's id has to be in it already; it is, since a popup cannot be
         // mapped before the surface it hangs from.
         let anchor = popup_anchor(state, known, surface);
+        let transient_for = transient_parent(state, known, surface);
+        let overlay = overlay_at(state, surface);
         let mut is_new = false;
         let tracked = known.entry(surface.id()).or_insert_with(|| {
             is_new = true;
@@ -2146,6 +2266,7 @@ fn stream_dirty(
                 title: None,
                 app_id: None,
                 anchor: None,
+                overlay: None,
                 locked: false,
             }
         });
@@ -2189,6 +2310,15 @@ fn stream_dirty(
 
         let commits = tree_commits(surface);
         if commits.is_empty() || (tracked.commits == commits && !keyframe) {
+            continue;
+        }
+        // A client that commits without waiting for its frame callback (a game
+        // presenting in mailbox or immediate mode) would otherwise have every
+        // commit encoded and queued, and the queue is seconds of input lag.
+        // Skipped, not dropped: the commits stay unseen, so the newest picture
+        // goes out once the browser acks, and H.264 still references the last
+        // frame it actually sent.
+        if !keyframe && !tracked.clock.has_room(std::time::Instant::now()) {
             continue;
         }
         // Prefer the client's own GPU buffer: its dimensions are known without
@@ -2247,7 +2377,13 @@ fn stream_dirty(
             .as_ref()
             .map_or((0, 0), |planes| (planes.fourcc, planes.modifier));
         let attempt = (size, wanted, fourcc, modifier);
-        if tracked.encoder.is_none() && anchor.is_none() && tracked.unencodable != Some(attempt) {
+        // Nor a layer surface, which is drawn over the desktop and so needs the
+        // alpha H.264 drops: slurp's selection is a tint, not a black screen.
+        if tracked.encoder.is_none()
+            && anchor.is_none()
+            && overlay.is_none()
+            && tracked.unencodable != Some(attempt)
+        {
             match encode::Encoder::new(
                 &render_node(),
                 size.width,
@@ -2282,8 +2418,9 @@ fn stream_dirty(
         // A resize invalidates whatever the browser is holding, and so does a
         // browser that has just joined: both take the whole surface.
         let resized = tracked.size != Some(size);
-        let moved = tracked.anchor != anchor;
+        let moved = tracked.anchor != anchor || tracked.overlay != overlay;
         tracked.anchor = anchor;
+        tracked.overlay = overlay;
         let announced = keyframe || resized || moved;
         if announced {
             tracked.size = Some(size);
@@ -2293,8 +2430,11 @@ fn stream_dirty(
                 content: content_rect(surface, size, image_scale(surface, state.scale)),
                 parent: anchor,
                 decorated: !decorates_itself,
+                floating: overlay.is_some() || floats(state, surface),
+                transient_for,
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 scale: (state.scale / image_scale(surface, state.scale) * 120.0).round() as u32,
+                overlay,
             }));
         }
         // After `SurfaceCreated`, never before: the browser hangs a title on a
@@ -2461,7 +2601,23 @@ fn streamed_surfaces(state: &Webland) -> Vec<WlSurface> {
     // encoded and paced down the same path. Everything above it differs, it is
     // configured in X and told to close in X, but none of that is pixels.
     surfaces.extend(state.x11.iter().filter_map(X11Surface::wl_surface));
+    surfaces.extend(
+        layer_map_for_output(&state.output)
+            .layers()
+            .map(|layer| layer.wl_surface().clone()),
+    );
     surfaces
+}
+
+/// Where a layer surface sits on the screen, in the browser's device pixels;
+/// `None` for anything that is not one.
+fn overlay_at(state: &Webland, surface: &WlSurface) -> Option<(i32, i32)> {
+    let layers = layer_map_for_output(&state.output);
+    let layer = layers.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)?;
+    let at = layers.layer_geometry(layer)?.loc;
+    #[allow(clippy::cast_possible_truncation)]
+    let device = |logical: i32| (f64::from(logical) * state.scale).round() as i32;
+    Some((device(at.x), device(at.y)))
 }
 
 /// Fire frame callbacks so every mapped client renders its next frame, but only
@@ -2554,6 +2710,9 @@ pub fn run_winit(
         _pointer_constraints_state: pointer_constraints_state,
         pointer_location: Point::from((0.0, 0.0)),
         output: browser_output(&dh, configured_size()),
+        screen: configured_size(),
+        layer_shell_state: WlrLayerShellState::new::<Webland>(&dh),
+        screencopy: screencopy::Screencopy::default(),
         xwayland_shell_state: XWaylandShellState::new::<Webland>(&dh),
         xwm: None,
         xdisplay: None,
@@ -2564,6 +2723,8 @@ pub fn run_winit(
         frame_interval: FRAME_INTERVAL,
         focus: None,
         size: configured_size(),
+        maximized: configured_size(),
+        framed: configured_size(),
         measured: false,
         scale: 1.0,
         announce_applications: false,
@@ -2572,7 +2733,8 @@ pub fn run_winit(
         popups: Vec::new(),
         popup_manager: PopupManager::default(),
         dh: dh.clone(),
-        clipboard: String::new(),
+        clipboard: ClipboardData::default(),
+        loop_handle: event_loop.handle(),
         copied,
         pastes,
         cursor: String::from("default"),
@@ -2616,6 +2778,7 @@ pub fn run_winit(
             Err(err) => tracing::warn!(command = ?cmd, %err, "failed to spawn client"),
         }
     }
+    apps::autostart(&env);
 
     let (mut backend, mut winit) = winit::init::<GlesRenderer>()?;
     // Scanned now and re-scanned only when a directory changes: installing or
@@ -2828,6 +2991,10 @@ pub fn run_headless(
     let pointer_constraints_state = PointerConstraintsState::new::<Webland>(&dh);
     let data_device_state = DataDeviceState::new::<Webland>(&dh);
     let primary_selection_state = PrimarySelectionState::new::<Webland>(&dh);
+    // Where on the screen an output is, in logical pixels; grim and slurp read
+    // it rather than guess from the mode and the scale.
+    let _xdg_output = OutputManagerState::new_with_xdg_output::<Webland>(&dh);
+    screencopy::create_global(&dh);
     let mut seat_state = SeatState::new();
     let seat = seat_state.new_wl_seat(&dh, "webland");
 
@@ -2844,6 +3011,9 @@ pub fn run_headless(
         _pointer_constraints_state: pointer_constraints_state,
         pointer_location: Point::from((0.0, 0.0)),
         output: browser_output(&dh, configured_size()),
+        screen: configured_size(),
+        layer_shell_state: WlrLayerShellState::new::<Webland>(&dh),
+        screencopy: screencopy::Screencopy::default(),
         xwayland_shell_state: XWaylandShellState::new::<Webland>(&dh),
         xwm: None,
         xdisplay: None,
@@ -2854,6 +3024,8 @@ pub fn run_headless(
         frame_interval: FRAME_INTERVAL,
         focus: None,
         size: configured_size(),
+        maximized: configured_size(),
+        framed: configured_size(),
         measured: false,
         scale: 1.0,
         announce_applications: false,
@@ -2862,7 +3034,8 @@ pub fn run_headless(
         popups: Vec::new(),
         popup_manager: PopupManager::default(),
         dh: dh.clone(),
-        clipboard: String::new(),
+        clipboard: ClipboardData::default(),
+        loop_handle: event_loop.handle(),
         copied,
         pastes,
         cursor: String::from("default"),
@@ -2906,6 +3079,7 @@ pub fn run_headless(
             Err(err) => tracing::warn!(command = ?cmd, %err, "failed to spawn client"),
         }
     }
+    apps::autostart(&env);
 
     // Scanned now and re-scanned only when a directory changes: installing or
     // removing an application while the session runs has to reach the launcher,
@@ -2995,6 +3169,7 @@ impl OutputHandler for Webland {}
 
 delegate_compositor!(Webland);
 delegate_output!(Webland);
+delegate_layer_shell!(Webland);
 delegate_xwayland_shell!(Webland);
 delegate_xdg_shell!(Webland);
 delegate_xdg_decoration!(Webland);
@@ -3047,7 +3222,7 @@ fn tell_scale(surface: &WlSurface, scale: f64) {
 mod tests {
     use super::{
         FrameClock, IDLE_FRAME_INTERVAL, INITIAL_FRAME_CREDIT, MAX_FRAME_CREDIT, STALE_FRAME,
-        ancestry, changed_region, clip, crop, pointer_surface, preferred_mime,
+        ancestry, changed_region, clip, crop, pointer_surface,
     };
     use std::time::{Duration, Instant};
     use webland_core::{Point, Rect, Size, SurfaceId};
@@ -3100,24 +3275,6 @@ mod tests {
         ] {
             assert_eq!(pointer_surface(&event), None);
         }
-    }
-
-    #[test]
-    fn preferred_mime_asks_for_text_and_nothing_else() {
-        let offers = |mimes: &[&str]| mimes.iter().map(|m| (*m).to_string()).collect::<Vec<_>>();
-        // The utf-8 spelling wins even when it is offered second.
-        assert_eq!(
-            preferred_mime(&offers(&["text/plain", "text/plain;charset=utf-8"])),
-            Some("text/plain;charset=utf-8")
-        );
-        assert_eq!(preferred_mime(&offers(&["text/plain"])), Some("text/plain"));
-        // A copied image or file list is not something to put on the clipboard
-        // of a browser, so nothing is asked for at all.
-        assert_eq!(
-            preferred_mime(&offers(&["image/png", "text/uri-list"])),
-            None
-        );
-        assert_eq!(preferred_mime(&[]), None);
     }
 
     #[test]
@@ -3213,6 +3370,11 @@ mod tests {
         assert!(clock.should_tick(now));
         clock.on_send(now);
         assert!(!clock.should_tick(now));
+        // Capture is gated on the same room, so a client that ignores its
+        // callbacks still cannot queue frames.
+        assert!(!clock.has_room(now));
+        clock.on_ack(now);
+        assert!(clock.has_room(now));
     }
 
     #[test]

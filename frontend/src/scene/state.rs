@@ -18,6 +18,7 @@ use webland_protocol::{
 use crate::compositor::SurfaceRenderer;
 use crate::decode::Decoder;
 
+use super::geometry;
 use super::remembered::{self, Placement};
 use crate::latency::Latency;
 
@@ -162,7 +163,7 @@ pub struct Scene {
     pub(super) keyframes: Rc<RefCell<Option<Keyframes>>>,
     /// Where the windows of this tab sat before it was last reloaded.
     pub(super) remembered: Rc<RefCell<HashMap<u64, Placement>>>,
-    pub(super) latency: Rc<Latency>,
+    pub latency: Rc<Latency>,
     pub(super) top: Rc<Cell<i32>>,
     pub(super) opened: Rc<Cell<i32>>,
 }
@@ -267,7 +268,7 @@ impl Scene {
             }
             // Straight onto the browser's clipboard: nothing in the shell wants
             // to hold a copy of it, and the point is to paste it elsewhere.
-            ServerMessage::Clipboard { text } => crate::input::set_clipboard(&text),
+            ServerMessage::Clipboard { data } => self.copied(data),
             ServerMessage::SurfaceRequest { id, request } => {
                 self.requests.set(Some((id.0, request)));
             }
@@ -298,7 +299,8 @@ impl Scene {
             }
             // Played by the page, handled before this (see `desktop::connect`):
             // no window owns it and nothing about it is drawn.
-            ServerMessage::Audio { .. } => {}
+            // Answered by the shell, which has the transport: see `connect`.
+            ServerMessage::Audio { .. } | ServerMessage::Screenshot => {}
             ServerMessage::Wallpaper { url } => {
                 self.wallpaper.set(url);
             }
@@ -340,6 +342,20 @@ impl Scene {
         if let Some(ack) = self.acks.borrow().as_ref() {
             ack(id, visible);
         }
+    }
+
+    /// A client copied something: onto the browser's own clipboard, so it can
+    /// be pasted anywhere on this machine.
+    fn copied(&self, data: webland_protocol::ClipboardData) {
+        let scene = self.clone();
+        crate::input::set_clipboard(data, move || {
+            scene.show_toast(
+                "Copy did not reach your clipboard",
+                Some(String::from(
+                    "browsers only allow it on https or localhost, so pasting elsewhere gives what was there before",
+                )),
+            );
+        });
     }
 
     /// Be told when a surface can make no use of anything but a keyframe.
@@ -466,6 +482,7 @@ impl Scene {
                     // client that bound the decoration protocol late
                     // would otherwise keep the chrome it opened with.
                     window.decorated = created.decorated;
+                    window.overlay = created.overlay;
                 }
             });
             if let Some(view) = self.views.borrow().get(&id)
@@ -479,7 +496,7 @@ impl Scene {
         // A popup is placed by its client, against the window that
         // opened it, so it takes no place in the cascade and none in
         // the stack: it draws above its parent, wherever that is.
-        let offset = if created.parent.is_some() {
+        let offset = if created.parent.is_some() || created.floating {
             0
         } else {
             let offset = self.opened.get() * CASCADE;
@@ -494,6 +511,34 @@ impl Scene {
             .is_none()
             .then(|| self.remembered.borrow().get(&id).copied())
             .flatten();
+        // A dialog opens centred over the window it belongs to, or over the
+        // desktop if it belongs to none. The cascade only ever grew, so after
+        // a few windows a dialog opened half off the bottom right corner.
+        let centre = (created.parent.is_none() && created.floating).then(|| {
+            let bounds = geometry::desktop_bounds();
+            let over = created
+                .transient_for
+                .and_then(|parent| {
+                    self.windows.with_untracked(|ws| {
+                        ws.iter().find(|w| w.id == parent.0).map(|w| {
+                            let (width, height) =
+                                geometry::frame_size(w.width, w.height, w.decorated);
+                            (f64::from(w.x), f64::from(w.y), width, height)
+                        })
+                    })
+                })
+                .unwrap_or((0.0, 0.0, bounds.0, bounds.1));
+            let size = geometry::frame_size(
+                shown(created.content.width),
+                shown(created.content.height),
+                created.decorated,
+            );
+            geometry::centered(size, over, bounds)
+        });
+        let (x, y) = remembered.map_or_else(
+            || centre.unwrap_or((40 + offset, 40 + offset)),
+            |placement| (placement.x, placement.y),
+        );
         self.windows.update(|ws| {
             ws.push(WindowState {
                 id,
@@ -503,8 +548,8 @@ impl Scene {
                 content: created.content,
                 title: String::from("…"),
                 app_id: None,
-                x: remembered.map_or(40 + offset, |placement| placement.x),
-                y: remembered.map_or(40 + offset, |placement| placement.y),
+                x,
+                y,
                 z: 0,
                 minimized: remembered.is_some_and(|placement| placement.minimized),
                 parent: created.parent,
@@ -518,6 +563,7 @@ impl Scene {
                 pointer_locked: false,
                 snap: None,
                 floating: None,
+                overlay: created.overlay,
             });
         });
         if created.parent.is_none() {

@@ -163,7 +163,7 @@ pub fn element_cursor_icon(el: &Element, guest_cursor: &str) -> &'static str {
 
     // 2. Buttons and interactive clickable UI:
     if el
-        .closest("button, a, input, select, textarea, .panel-btn, .task, .app, .menu-ws-btn, .alt-tab-item, .capture-release-btn, .toast-close")
+        .closest("button, a, input, select, textarea, .panel-btn, .task, .app, .menu-ws-btn, .alt-tab-item, .toast-close")
         .is_ok_and(|opt| opt.is_some())
     {
         return "pointer";

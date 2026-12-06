@@ -13,7 +13,7 @@ mod keyboard;
 mod keymap;
 mod locked;
 mod pointer;
-mod shortcuts;
+pub mod shortcuts;
 mod wheel;
 mod wire;
 

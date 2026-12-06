@@ -101,6 +101,30 @@ pub fn client_size(width: f64, height: f64, decorated: bool, bordered: bool) -> 
     }
 }
 
+/// A window's whole box in CSS pixels, chrome included, from its client size
+/// in device pixels.
+#[must_use]
+pub fn frame_size(width: u32, height: u32, decorated: bool) -> (f64, f64) {
+    let ratio = pixel_ratio();
+    let titlebar = if decorated { TITLEBAR } else { 0.0 };
+    (
+        f64::from(width) / ratio + 2.0 * BORDER,
+        f64::from(height) / ratio + 2.0 * BORDER + titlebar,
+    )
+}
+
+/// The corner that centres a box of `size` over `over` (x, y, width, height),
+/// kept inside `bounds` so its titlebar can always be grabbed.
+#[must_use]
+pub fn centered(size: (f64, f64), over: (f64, f64, f64, f64), bounds: (f64, f64)) -> (i32, i32) {
+    let (x, y, width, height) = over;
+    let x = (x + (width - size.0) / 2.0).min(bounds.0 - size.0).max(0.0);
+    let y = (y + (height - size.1) / 2.0)
+        .min(bounds.1 - size.1)
+        .max(0.0);
+    (coord(x), coord(y))
+}
+
 /// The whole desktop, everything the panel has not taken, as a client size.
 #[must_use]
 pub fn maximized_size(decorated: bool) -> Size {
@@ -206,3 +230,33 @@ pub struct ActiveResize {
 /// Where a move began: the pointer's offset into the titlebar, and the corner
 /// the window started from: (dx, dy, `orig_x`, `orig_y`).
 pub type Grab = (f64, f64, i32, i32);
+
+#[cfg(test)]
+mod tests {
+    use super::centered;
+
+    #[test]
+    fn a_dialog_centres_over_its_parent_and_stays_on_screen() {
+        let bounds = (1920.0, 1040.0);
+        // Over a parent.
+        assert_eq!(
+            centered((400.0, 300.0), (100.0, 100.0, 800.0, 600.0), bounds),
+            (300, 250)
+        );
+        // Over the desktop.
+        assert_eq!(
+            centered((400.0, 300.0), (0.0, 0.0, 1920.0, 1040.0), bounds),
+            (760, 370)
+        );
+        // A parent near the corner does not push it off the edge.
+        assert_eq!(
+            centered((400.0, 300.0), (1800.0, 900.0, 400.0, 300.0), bounds),
+            (1520, 740)
+        );
+        // Bigger than the screen: the titlebar stays reachable.
+        assert_eq!(
+            centered((3000.0, 2000.0), (0.0, 0.0, 1920.0, 1040.0), bounds),
+            (0, 0)
+        );
+    }
+}

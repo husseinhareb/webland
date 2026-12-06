@@ -88,12 +88,6 @@ pub fn toggle(scene: StoredValue<Scene, LocalStorage>) {
     } else if let Some(el) = doc.document_element() {
         el.request_pointer_lock();
     }
-    scene.with_value(|s| {
-        s.show_toast(
-            "Cursor Locked",
-            Some(String::from("Press ESC anytime to release")),
-        );
-    });
 }
 
 /// Go fullscreen, or come back.

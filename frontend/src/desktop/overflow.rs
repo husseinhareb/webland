@@ -7,10 +7,16 @@
 //! itself, one click away, the way Windows has since the chevron appeared
 //! beside its clock. What is chosen here persists: see [`crate::scene::Settings`].
 
-use leptos::html::Input;
+// The settings tray is one long view; splitting it would only scatter the markup.
+#![allow(clippy::too_many_lines)]
+
+use std::rc::Rc;
+
 use leptos::prelude::*;
 
-use crate::scene::Scene;
+use crate::input::shortcuts;
+use crate::protocol::WebSocketTransport;
+use crate::scene::{Bindings, Scene};
 
 use super::{capture, wallpaper};
 
@@ -31,12 +37,22 @@ const LAYOUTS: [(&str, &str); 12] = [
 ];
 
 #[component]
-pub fn Overflow(scene: StoredValue<Scene, LocalStorage>) -> impl IntoView {
+pub fn Overflow(
+    scene: StoredValue<Scene, LocalStorage>,
+    transport: StoredValue<Option<Rc<WebSocketTransport>>, LocalStorage>,
+) -> impl IntoView {
     let captured = scene.with_value(|scene| scene.captured);
     let fullscreen = scene.with_value(|scene| scene.fullscreen);
     let settings = scene.with_value(|scene| scene.settings);
     let open = RwSignal::new(false);
-    let wallpaper_ref: NodeRef<Input> = NodeRef::new();
+    let listing: RwSignal<Option<wallpaper::Listing>> = RwSignal::new(None);
+    let edit = move |index: usize, change: fn(&mut (String, String), String), value: String| {
+        settings.bindings.update(|b| {
+            if let Some(binding) = b.0.get_mut(index) {
+                change(binding, value);
+            }
+        });
+    };
 
     view! {
         <div class="panel-controls">
@@ -82,34 +98,79 @@ pub fn Overflow(scene: StoredValue<Scene, LocalStorage>) -> impl IntoView {
                     <i class=move || if fullscreen.get() { "fa-solid fa-compress" } else { "fa-solid fa-expand" }></i>
                     {move || if fullscreen.get() { " Windowed" } else { " Fullscreen" }}
                 </button>
-
-                <div class="overflow-heading">"Appearance"</div>
-                // The picker is the platform's own; the button is only
-                // there because a bare file input looks like a form.
-                <input
-                    node_ref=wallpaper_ref
-                    class="wallpaper-file"
-                    type="file"
-                    accept="image/*"
-                    on:change=move |_| {
-                        open.set(false);
-                        if let Some(input) = wallpaper_ref.get() {
-                            wallpaper::chosen(&input, scene);
-                        }
-                    }
-                />
                 <button
                     class="overflow-item"
                     on:pointerdown=move |_| {
-                        if let Some(input) = wallpaper_ref.get() {
-                            input.click();
+                        open.set(false);
+                        if let Some(transport) = transport.get_value() {
+                            shortcuts::run(&transport, settings.screenshot.get_untracked());
                         }
                     }
-                    title="Pick a background image"
+                    title="Run the screenshot command (Print)"
+                >
+                    <i class="fa-solid fa-camera"></i>
+                    " Screenshot"
+                </button>
+
+                <div class="overflow-heading">"Appearance"</div>
+                // Browses the server's files, not the browser's: the image
+                // belongs to the machine running webland.
+                <button
+                    class="overflow-item"
+                    on:pointerdown=move |_| {
+                        if listing.get_untracked().is_some() {
+                            listing.set(None);
+                        } else {
+                            wallpaper::browse(String::new(), listing, scene);
+                        }
+                    }
+                    title="Pick a background image from the server"
                 >
                     <i class="fa-regular fa-image"></i>
                     " Wallpaper…"
                 </button>
+                {move || {
+                    listing.get().map(|l| {
+                        let up = l.parent();
+                        let rows = l.entries.iter().map(|(is_dir, name)| {
+                            let path = l.join(name);
+                            let icon = if *is_dir { "fa-regular fa-folder" } else { "fa-regular fa-image" };
+                            let is_dir = *is_dir;
+                            view! {
+                                <button
+                                    class="overflow-item"
+                                    on:pointerdown=move |_| {
+                                        if is_dir {
+                                            wallpaper::browse(path.clone(), listing, scene);
+                                        } else {
+                                            open.set(false);
+                                            listing.set(None);
+                                            wallpaper::choose(path.clone(), scene);
+                                        }
+                                    }
+                                >
+                                    <i class=icon></i>
+                                    {name.clone()}
+                                </button>
+                            }
+                        }).collect_view();
+                        view! {
+                            <div class="wallpaper-browser">
+                                <div class="overflow-heading">{l.dir.clone()}</div>
+                                {up.map(|up| view! {
+                                    <button
+                                        class="overflow-item"
+                                        on:pointerdown=move |_| wallpaper::browse(up.clone(), listing, scene)
+                                    >
+                                        <i class="fa-solid fa-arrow-up"></i>
+                                        " .."
+                                    </button>
+                                })}
+                                {rows}
+                            </div>
+                        }
+                    })
+                }}
                 {move || {
                     scene.with_value(|s| s.wallpaper.get()).is_some().then(|| {
                         view! {
@@ -174,6 +235,46 @@ pub fn Overflow(scene: StoredValue<Scene, LocalStorage>) -> impl IntoView {
                 <datalist id="webland-layouts">
                     {LAYOUTS.map(|(code, name)| view! { <option value=code>{name}</option> })}
                 </datalist>
+
+                <div class="overflow-heading">"Shortcuts"</div>
+                <label class="overflow-row stacked">
+                    "Screenshot (Print)"
+                    <input type="text" class="overflow-field wide" spellcheck="false"
+                        prop:value=settings.screenshot
+                        on:change=move |e| settings.screenshot.set(event_target_value(&e)) />
+                </label>
+                // Rebuilt whole on every change, which is fine: fields commit on
+                // change, so nothing is mid-edit when it happens.
+                {move || {
+                    settings.bindings.get().0.into_iter().enumerate().map(|(index, (chord, command))| {
+                        view! {
+                            <div class="overflow-row binding">
+                                <input type="text" class="overflow-field chord" readonly
+                                    placeholder="press keys" prop:value=chord
+                                    on:keydown=move |e| {
+                                        if let Some(chord) = shortcuts::chord(&e) {
+                                            e.prevent_default();
+                                            edit(index, |b, v| b.0 = v, chord);
+                                        }
+                                    } />
+                                <input type="text" class="overflow-field" spellcheck="false"
+                                    placeholder="command" prop:value=command
+                                    on:change=move |e| edit(index, |b, v| b.1 = v, event_target_value(&e)) />
+                                <button class="overflow-item" title="Remove"
+                                    on:pointerdown=move |_| settings.bindings.update(|b| { b.0.remove(index); })>
+                                    <i class="fa-solid fa-trash-can"></i>
+                                </button>
+                            </div>
+                        }
+                    }).collect_view()
+                }}
+                <button
+                    class="overflow-item"
+                    on:pointerdown=move |_| settings.bindings.update(|b: &mut Bindings| b.0.push(Default::default()))
+                >
+                    <i class="fa-solid fa-plus"></i>
+                    " Add Shortcut"
+                </button>
             </div>
         </div>
     }

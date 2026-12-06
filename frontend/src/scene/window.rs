@@ -73,4 +73,17 @@ pub struct WindowState {
     pub snap: Option<SnapZone>,
     /// Floating geometry prior to snapping/maximizing: (x, y, width, height)
     pub floating: Option<(i32, i32, u32, u32)>,
+    /// Set for a layer surface (slurp's selection, a launcher): where it sits
+    /// on the desktop, in device pixels. Like a popup it is no window: no
+    /// chrome, no task button, and it draws over everything.
+    pub overlay: Option<(i32, i32)>,
+}
+
+impl WindowState {
+    /// A window of its own, rather than a popup or an overlay: what gets a task
+    /// button, a place in Alt+Tab, and remembered across a reload.
+    #[must_use]
+    pub fn is_window(&self) -> bool {
+        self.parent.is_none() && self.overlay.is_none()
+    }
 }

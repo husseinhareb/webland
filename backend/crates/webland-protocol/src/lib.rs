@@ -28,6 +28,27 @@ pub enum WireError {
     Decode(String),
 }
 
+/// What is on a clipboard, in the few forms a browser can hold and hand over:
+/// plain text, HTML, and a PNG. One copy often carries several (a web page
+/// selection is text and HTML both), so they travel together and the receiver
+/// offers whatever is present. Files and other formats do not cross.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardData {
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub png: Option<Vec<u8>>,
+}
+
+impl ClipboardData {
+    /// Nothing worth sending: every form is absent or empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.text.as_deref().is_none_or(str::is_empty)
+            && self.html.as_deref().is_none_or(str::is_empty)
+            && self.png.as_deref().is_none_or(<[u8]>::is_empty)
+    }
+}
+
 /// Encode a message into a single wire frame.
 ///
 /// # Errors
@@ -184,6 +205,12 @@ pub struct SurfaceCreated {
     /// let the compositor answer, so the shell drawing a titlebar of its own
     /// would put a second one directly above the client's.
     pub decorated: bool,
+    /// Whether this window opens at its own size rather than maximized: a
+    /// dialog, or a window that cannot be resized.
+    pub floating: bool,
+    /// The window this one is a dialog of (`xdg_toplevel.set_parent`, or X's
+    /// `WM_TRANSIENT_FOR`), which it opens centred over.
+    pub transient_for: Option<SurfaceId>,
     /// Device pixels per image pixel, in 120ths (the unit `wp_fractional_scale`
     /// counts in).
     ///
@@ -192,6 +219,10 @@ pub struct SurfaceCreated {
     /// draws at 1x whatever it is told, and the browser enlarges it rather than
     /// show it at a fraction of its size.
     pub scale: u32,
+    /// Set for a layer-shell surface (slurp's selection, a launcher): where it
+    /// sits on the screen, in device pixels. It has no chrome and draws over
+    /// every window, the panel excepted.
+    pub overlay: Option<(i32, i32)>,
 }
 
 /// [`SurfaceCreated::scale`] for a surface drawn at the screen's density.
@@ -330,10 +361,10 @@ pub enum ServerMessage {
     Audio {
         payload: Vec<u8>,
     },
-    /// A client put this text on the clipboard; the browser should too, so a
-    /// copy inside webland can be pasted anywhere on the machine.
+    /// A client put this on the clipboard; the browser should too, so a copy
+    /// inside webland can be pasted anywhere on the machine.
     Clipboard {
-        text: String,
+        data: ClipboardData,
     },
     /// A surface has requested or released a pointer lock constraint (e.g. Minecraft in-game).
     PointerConstraint {
@@ -390,6 +421,9 @@ pub enum ServerMessage {
     NotificationClosed {
         id: u32,
     },
+    /// A screen capture client (grim) asked for the screen. Only the browser
+    /// knows what is on it, so it answers with [`ClientMessage::Screenshot`].
+    Screenshot,
 }
 
 /// One pointer shape, read from the host's cursor theme.
@@ -433,9 +467,14 @@ pub enum ClientMessage {
     /// Sent on the paste rather than whenever the clipboard changes, because a
     /// page cannot read a clipboard it was not handed: the paste event is the
     /// browser handing it over, and needs no permission to do it.
-    Clipboard { text: String },
+    Clipboard { data: ClipboardData },
     /// Start the application with this id, as the launcher does.
     Launch { id: u32 },
+    /// Run a shell command in the session, as a keyboard shortcut does.
+    ///
+    /// No more than a launch already allows: the viewer is logged in as the
+    /// user whose session this is, and can open a terminal anyway.
+    Run { command: String },
     /// Click a tray icon: the item's own action, or its alternate one.
     ///
     /// What the action does is entirely the application's business; most
@@ -481,7 +520,20 @@ pub enum ClientMessage {
     /// `scale` is the browser's `devicePixelRatio`: clients are told it, and
     /// configured at `size` divided by it, so they draw their interface at a
     /// readable size and their pixels at the screen's density.
-    Resize { size: Size, scale: f64 },
+    ///
+    /// `screen` is the desktop the browser shows, panel excluded: the output
+    /// a screen capture covers and a layer surface is laid out on.
+    ///
+    /// `maximized` and `framed` are what the shell maximizes a window to,
+    /// without and with its own titlebar: a new window is configured at one of
+    /// them from the start, rather than drawn once at `size` and again maximized.
+    Resize {
+        size: Size,
+        scale: f64,
+        screen: Size,
+        maximized: Size,
+        framed: Size,
+    },
     /// Send full contents for every surface on the next frame.
     ///
     /// Frames carry only damaged regions, so a browser joining mid-stream has
@@ -503,18 +555,43 @@ pub enum ClientMessage {
     /// refresh; slower caps a 144 Hz screen at 60. Only the browser can measure
     /// its screen.
     RefreshRate { millihertz: u32 },
+    /// The desktop as the browser shows it, answering [`ServerMessage::Screenshot`]:
+    /// deflated RGBA, in device pixels.
+    Screenshot {
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ClientMessage, Codec, InputEvent, ServerMessage, SurfaceCreated, SurfaceFrame, decode,
-        encode,
+        ClientMessage, ClipboardData, Codec, InputEvent, ServerMessage, SurfaceCreated,
+        SurfaceFrame, decode, encode,
     };
     use webland_core::{Point, Rect, Size, SurfaceId};
 
     // Round-trips through the real wire codec (`encode`/`decode`); the exact
     // bytes both the backend and the WASM frontend put on the wire.
+
+    #[test]
+    fn clipboard_round_trips_in_both_directions() {
+        let data = ClipboardData {
+            text: Some(String::from("hi")),
+            html: None,
+            png: Some(vec![0, 255, 7]),
+        };
+        let down = ServerMessage::Clipboard { data: data.clone() };
+        assert_eq!(
+            decode::<ServerMessage>(&encode(&down).unwrap()).unwrap(),
+            down
+        );
+        let up = ClientMessage::Clipboard { data: data.clone() };
+        assert_eq!(decode::<ClientMessage>(&encode(&up).unwrap()).unwrap(), up);
+        assert!(ClipboardData::default().is_empty());
+        assert!(!data.is_empty());
+    }
 
     #[test]
     fn surface_created_round_trips() {
@@ -532,7 +609,10 @@ mod tests {
             },
             parent: None,
             decorated: true,
+            floating: false,
+            transient_for: None,
             scale: 120,
+            overlay: None,
         });
         let frame = encode(&msg).unwrap();
         assert_eq!(msg, decode::<ServerMessage>(&frame).unwrap());

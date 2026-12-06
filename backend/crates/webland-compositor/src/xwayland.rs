@@ -12,6 +12,7 @@
 //! configure request is granted, and stacking is not the compositor's business.
 
 use std::borrow::Cow;
+use std::os::fd::OwnedFd;
 use std::process::Stdio;
 
 use smithay::desktop::PopupKind;
@@ -25,8 +26,9 @@ use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Rectangle, Serial};
 use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
-use smithay::xwayland::xwm::{Reorder, ResizeEdge, XwmId};
+use smithay::xwayland::xwm::{Reorder, ResizeEdge, WmWindowType, XwmId};
 use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
 
 use crate::Webland;
@@ -106,8 +108,14 @@ impl Webland {
     /// window actually sits is browser-side state the compositor never learns;
     /// the same reason `xdg_toplevel` windows are configured at a size and told
     /// nothing about position.
-    fn x11_rect(&self) -> Rectangle<i32, Logical> {
-        let (width, height) = self.size;
+    /// What a plain X window is sized to: maximized, as the browser shows it.
+    /// `is_decorated` means the client draws its own frame.
+    fn x11_rect(&self, window: &X11Surface) -> Rectangle<i32, Logical> {
+        let (width, height) = if window.is_decorated() {
+            self.maximized
+        } else {
+            self.framed
+        };
         Rectangle::from_size((width.max(1), height.max(1)).into())
     }
 
@@ -133,13 +141,46 @@ impl Webland {
     }
 
     /// Configure every X window at the browser's new size, as a resize does for
-    /// `xdg_toplevel` clients.
+    /// `xdg_toplevel` clients. Not a floating one, which keeps its own.
     pub(crate) fn resize_x11(&mut self) {
-        let rect = self.x11_rect();
-        for window in &self.x11 {
-            if let Err(err) = window.configure(rect) {
+        for window in self.x11.iter().filter(|window| !floats(window)) {
+            if let Err(err) = window.configure(self.x11_rect(window)) {
                 tracing::warn!(%err, "could not resize an X11 window");
             }
+        }
+    }
+}
+
+/// Whether an X window floats at its own size: anything typed as other than a
+/// plain window (a dialog, a splash, a utility), one transient for another, and
+/// one whose size hints fix its size.
+pub(crate) fn floats(window: &X11Surface) -> bool {
+    window.is_override_redirect()
+        || window.is_transient_for().is_some()
+        || window
+            .window_type()
+            .is_some_and(|kind| kind != WmWindowType::Normal)
+        || window
+            .min_size()
+            .is_some_and(|min| Some(min) == window.max_size())
+}
+
+impl Webland {
+    /// Put the X window behind `surface` on top of X's own stacking.
+    ///
+    /// Every X window sits at the origin, since where it really is belongs to
+    /// the browser, so to X they all overlap, and X hands a pointer event to
+    /// whichever is on top at that point. That has to be the one the browser
+    /// shows under the pointer, or a click lands in another window: Steam's main
+    /// window took no clicks at all while its "Special Offers" sat above it.
+    pub(crate) fn raise_x11(&mut self, surface: &WlSurface) {
+        let Some(window) = self.x11_for(surface).cloned() else {
+            return;
+        };
+        if let Some(wm) = self.xwm.as_mut()
+            && let Err(err) = wm.raise_window(&window)
+        {
+            tracing::warn!(%err, "could not raise an X11 window");
         }
     }
 }
@@ -176,16 +217,53 @@ impl XwmHandler for Webland {
 
     fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
 
+    /// Only the clipboard is bridged; see [`crate::clipboard`].
+    fn allow_selection_access(&mut self, _xwm: XwmId, selection: SelectionTarget) -> bool {
+        crate::clipboard::allow_x11(selection)
+    }
+
+    /// An X client wants what is on the seat's clipboard.
+    fn send_selection(
+        &mut self,
+        _xwm: XwmId,
+        selection: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+    ) {
+        if crate::clipboard::allow_x11(selection) {
+            self.x11_paste(mime_type, fd);
+        }
+    }
+
+    /// An X client copied something.
+    fn new_selection(&mut self, xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        if crate::clipboard::allow_x11(selection) {
+            self.x11_copied(xwm, mime_types);
+        }
+    }
+
+    fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
+        if crate::clipboard::allow_x11(selection) {
+            self.x11_cleared();
+        }
+    }
+
     fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
 
     /// An X client is asking for its window to appear.
     ///
     /// Granted, at the size the browser is showing; an X client picks its own
     /// size and would otherwise open at whatever it last remembered, which on a
-    /// desktop whose size the browser owns is a guess.
+    /// desktop whose size the browser owns is a guess. A floating window keeps
+    /// the size it asked for.
     fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
         tracing::info!(title = %window.title(), class = %window.class(), "new X11 window mapped");
-        if let Err(err) = window.configure(self.x11_rect()) {
+        let rect = if floats(&window) {
+            Rectangle::from_size(window.geometry().size)
+        } else {
+            self.x11_rect(&window)
+        };
+        if let Err(err) = window.configure(rect) {
             tracing::warn!(%err, "could not size an X11 window");
         }
         if let Err(err) = window.set_mapped(true) {
@@ -228,7 +306,7 @@ impl XwmHandler for Webland {
         h: Option<u32>,
         _reorder: Option<Reorder>,
     ) {
-        let mut rect = self.x11_rect();
+        let mut rect = self.x11_rect(&window);
         #[allow(clippy::cast_possible_wrap)]
         {
             if let Some(w) = w {

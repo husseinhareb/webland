@@ -12,7 +12,7 @@ use webland_core::{Size, SurfaceId};
 use webland_protocol::{ClientMessage, encode};
 
 use crate::latency::Latency;
-use crate::scene::{CursorArt, Scene, SnapZone, pixel_ratio, pixels, whole_blocks};
+use crate::scene::{CursorArt, Scene, SnapZone, desktop_bounds, pixel_ratio, pixels, whole_blocks};
 
 use super::chrome::{AltTabModal, ToastContainer};
 use super::connect::connect;
@@ -47,12 +47,23 @@ pub fn window_size() -> Option<Size> {
     })
 }
 
+/// The desktop the browser shows, panel excluded, in device pixels: the
+/// output a screen capture covers and a layer surface is laid out on.
+pub fn screen_size() -> Size {
+    let ratio = pixel_ratio();
+    let (width, height) = desktop_bounds();
+    Size {
+        width: pixels(width * ratio),
+        height: pixels(height * ratio),
+    }
+}
+
 #[component]
 pub fn Desktop() -> impl IntoView {
     let status = RwSignal::new(String::from("connecting…"));
     let latency = Rc::new(Latency::new());
     let scene = Scene::new(latency.clone());
-    let transport = connect(status, scene.clone(), latency.clone());
+    let transport = connect(status, scene.clone());
 
     let windows = scene.windows;
     let ids = Memo::new(move |_| windows.get().iter().map(|w| w.id).collect::<Vec<_>>());
@@ -145,17 +156,6 @@ pub fn Desktop() -> impl IntoView {
                                 rect.x, rect.y, rect.width, rect.height
                             )
                         />
-                    }
-                })
-            }}
-            {move || {
-                captured.get().then(|| {
-                    view! {
-                        <div class="capture-banner">
-                            <span class="capture-text">"Cursor Locked: press ESC to release"</span>
-                            <button class="capture-release-btn"
-                                    on:pointerdown=move |_| capture::release(scene)>"Release"</button>
-                        </div>
                     }
                 })
             }}

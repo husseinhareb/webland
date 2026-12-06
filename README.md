@@ -77,7 +77,7 @@ Menus, tooltips and dropdown lists are popups that the application places agains
 
 The pointer takes whatever shape the application asks for through `wp_cursor_shape_manager_v1`. Those shape names are CSS's own cursor names, so they go straight onto the canvas: an I-beam over text, a hand over a link, nothing at all where a game hides it. A client that grabs the pointer, like a game turning its camera, gets pointer lock in the browser and raw relative motion. While the lock is held the browser routes no events at all, so the shell keeps a virtual cursor, drawn from the host's cursor theme, and works out what is under it itself.
 
-The clipboard works in both directions. Copying inside an application puts the text on the browser's clipboard, so it pastes anywhere on your machine. Pasting hands your clipboard to the application through the browser's own `paste` event, which is the one way a page gets the clipboard without a permission prompt. When you come back to the tab after copying something elsewhere, the clipboard is read once more, which the browser asks your permission for the first time. Only text crosses; images and file lists do not.
+The clipboard works in both directions, for text, HTML and PNG images, and for X11 applications as well as Wayland ones. Copying inside an application puts it on the browser's clipboard, so it pastes anywhere on your machine. Pasting hands your clipboard to the application through the browser's own `paste` event, which is the one way a page gets the clipboard without a permission prompt. When you come back to the tab after copying something elsewhere, the clipboard is read once more, which the browser asks your permission for the first time. A paste that finds your clipboard unchanged since the last copy inside webland leaves the application's own copy in place, so copying between two applications keeps every format. Writing to your clipboard needs https or localhost, which browsers insist on; a toast says so once if it is refused. Highlighting text (the primary selection) stays between applications and never touches your clipboard. Images are PNG only, a copy over 8 MiB of text or 32 MiB of image is left out rather than cut, and file lists do not cross.
 
 Window positions, workspaces and minimized state are kept for the tab, so reloading the page does not scatter the windows.
 
@@ -155,13 +155,25 @@ cargo install trunk
 
 ```sh
 ./run.sh            # backend and trunk serve, debug build
-./run.sh release    # build both in release, then run them
+./run.sh release    # build both in release, then run the server alone
 ./run.sh build      # release build only
 ./run.sh run        # run the release build without rebuilding
+./run.sh install    # release build, installed as a systemd user service
 ./run.sh check      # fmt, clippy and tests for both halves, plus a wasm build
 ```
 
-Open `http://127.0.0.1:3030/` and log in on the greeter with the username and password of the account the server runs as. The page reaches the protocol socket at `/ws` on its own origin, proxied to the backend, so only one port ever needs to be reachable.
+Open `http://127.0.0.1:3030/` and log in on the greeter with the username and password of the account the server runs as. The page reaches the protocol socket at `/ws` on its own origin, so only one port ever needs to be reachable. In development trunk serves the page and forwards `/ws` and `/api` to the backend; in release the server serves the built page itself, and is the only process.
+
+### As a service
+
+```sh
+./run.sh install                  # build, copy to ~/.local, install webland.service
+systemctl --user start webland    # by hand; it never starts by itself
+systemctl --user restart webland  # after the next install
+journalctl --user -u webland -f   # logs
+```
+
+The server and the page are copied to `~/.local/bin/webland-server` and `~/.local/share/webland/site`, so building in the source tree never changes what the running service serves. Settings from the table below go in `systemctl --user edit webland`.
 
 The compositor opens its own `wayland-N` socket and prints the name. Start an application with the desktop, or point one at the socket yourself:
 
@@ -183,7 +195,8 @@ If windows are arriving without the zero-copy path, `cargo run --manifest-path b
 | `WEBLAND_SPAWN` | none | Program to start with the compositor (a name or path, without arguments) |
 | `WEBLAND_SIZE` | `1280x800` | Screen size until a browser connects and reports its own |
 | `WEBLAND_PORT` | `3030` | Port the page is served on |
-| `WEBLAND_WS` | `127.0.0.1:9001` | Address the protocol socket binds to |
+| `WEBLAND_WS` | `127.0.0.1:9001` | Address the server binds to (`127.0.0.1:3030` in release, where it serves the page too) |
+| `WEBLAND_SITE` | none | Built frontend to serve; set by `run.sh release` and the service |
 | `WEBLAND_RENDER_NODE` | `/dev/dri/renderD128` | GPU to render and encode on |
 | `WEBLAND_BITRATE` | 8 Mbit/s | Ceiling for the encoder |
 | `WEBLAND_LAYOUT`, `WEBLAND_VARIANT` | host layout | Default xkb layout, until a browser picks its own in the settings |
@@ -243,7 +256,7 @@ cargo run --release --manifest-path backend/Cargo.toml \
 Webland is a working desktop and still young. Things to know before relying on it:
 
 - Applications without fractional scaling support, X11 ones included, are enlarged by the browser on HiDPI screens and look a little soft
-- The clipboard carries text only
+- The clipboard carries text, HTML and PNG only
 - Ctrl+W, Ctrl+T, F11 and similar keys go to the browser unless you are in fullscreen with Keyboard Lock
 - On a link too slow for the stream the server drops the browser rather than queue frames forever, and the page says it is disconnected until you reload
 - There are no packages yet; build it from source

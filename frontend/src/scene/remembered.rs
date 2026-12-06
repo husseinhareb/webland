@@ -34,8 +34,7 @@ const KEY: &str = "webland.layout";
 pub fn load() -> HashMap<u64, Placement> {
     storage()
         .and_then(|storage| storage.get_item(KEY).ok().flatten())
-        .map(|text| parse(text.as_str()))
-        .unwrap_or_default()
+        .map_or_default(|text| parse(text.as_str()))
 }
 
 /// Remember where the windows are now.
@@ -57,7 +56,7 @@ fn storage() -> Option<web_sys::Storage> {
 fn format(windows: &[WindowState]) -> String {
     windows
         .iter()
-        .filter(|window| window.parent.is_none())
+        .filter(|window| window.is_window())
         .map(|window| {
             format!(
                 "{},{},{},{},{}",

@@ -1,12 +1,11 @@
 //! The desktop background, chosen by the user and saved on the server.
 //!
-//! Stored on the server at `$XDG_CONFIG_HOME/webland/wallpaper` and fetched via
+//! Picked from the server's own files (see [`browse`]), stored on the server at `$XDG_CONFIG_HOME/webland/wallpaper` and fetched via
 //! `/api/wallpaper`. Changes are broadcast to all connected sessions via
 //! `ServerMessage::Wallpaper`.
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::HtmlInputElement;
 
 use crate::scene::Scene;
 
@@ -30,27 +29,74 @@ pub fn style(wallpaper: Option<&String>) -> String {
     })
 }
 
-/// Read the file the user picked, upload it to the server, and notify the scene.
-pub fn chosen(input: &HtmlInputElement, scene: StoredValue<Scene, LocalStorage>) {
-    let Some(file) = input.files().and_then(|files| files.get(0)) else {
-        return;
-    };
+/// A directory on the server: where it is, and its subdirectories (`true`)
+/// and images (`false`) by name.
+#[derive(Clone, Debug)]
+pub struct Listing {
+    pub dir: String,
+    pub entries: Vec<(bool, String)>,
+}
 
+impl Listing {
+    /// The directory above, if there is one.
+    #[must_use]
+    pub fn parent(&self) -> Option<String> {
+        let path = self.dir.trim_end_matches('/');
+        let cut = path.rfind('/')?;
+        Some(if cut == 0 {
+            String::from("/")
+        } else {
+            path[..cut].to_string()
+        })
+    }
+
+    /// The path of an entry in this directory.
+    #[must_use]
+    pub fn join(&self, name: &str) -> String {
+        format!("{}/{name}", self.dir.trim_end_matches('/'))
+    }
+}
+
+/// List a directory on the server (its home directory when `dir` is empty).
+/// The wallpaper is picked from the machine running webland, not the browser's.
+pub fn browse(
+    dir: String,
+    listing: RwSignal<Option<Listing>>,
+    scene: StoredValue<Scene, LocalStorage>,
+) {
     wasm_bindgen_futures::spawn_local(async move {
-        match upload(&file).await {
-            Ok(()) => {
-                scene.with_value(|s| {
-                    s.show_toast(String::from("Wallpaper updated"), None);
-                });
+        let url = format!("/api/browse?dir={}", js_sys::encode_uri_component(&dir));
+        match request("GET", &url, None).await {
+            Ok(text) => {
+                let mut lines = text.lines();
+                let dir = lines.next().unwrap_or_default().to_string();
+                let entries = lines
+                    .filter_map(|l| l.split_once('\t'))
+                    .map(|(kind, name)| (kind == "d", name.to_string()))
+                    .collect();
+                listing.set(Some(Listing { dir, entries }));
             }
-            Err(_) => {
-                scene.with_value(|s| {
-                    s.show_toast(
-                        String::from("Failed to set wallpaper"),
-                        Some(String::from("could not upload image to server")),
-                    );
-                });
-            }
+            Err(_) => scene.with_value(|s| {
+                s.show_toast(String::from("Cannot open folder"), Some(dir));
+            }),
+        }
+    });
+}
+
+/// Make a file on the server the wallpaper. Every connected browser is told by
+/// the server, so there is nothing to do here but report a failure.
+pub fn choose(path: String, scene: StoredValue<Scene, LocalStorage>) {
+    wasm_bindgen_futures::spawn_local(async move {
+        if request("POST", "/api/wallpaper/path", Some(&path))
+            .await
+            .is_err()
+        {
+            scene.with_value(|s| {
+                s.show_toast(
+                    String::from("Failed to set wallpaper"),
+                    Some(String::from("the server could not use that image")),
+                );
+            });
         }
     });
 }
@@ -69,40 +115,29 @@ pub fn clear(scene: StoredValue<Scene, LocalStorage>) {
     });
 }
 
-async fn upload(file: &web_sys::File) -> Result<(), wasm_bindgen::JsValue> {
-    let window = web_sys::window().ok_or_else(|| wasm_bindgen::JsValue::from_str("no window"))?;
-    let init = web_sys::RequestInit::new();
-    init.set_method("POST");
-    init.set_body(file);
-
-    let headers = web_sys::Headers::new()?;
-    let file_type = file.type_();
-    if !file_type.is_empty() {
-        headers.set("Content-Type", &file_type)?;
-    }
-    init.set_headers(&headers);
-
-    let request = web_sys::Request::new_with_str_and_init("/api/wallpaper", &init)?;
-    let resp_value =
-        wasm_bindgen_futures::JsFuture::from(window.fetch_with_request(&request)).await?;
-    let resp: web_sys::Response = resp_value.dyn_into()?;
-    if !resp.ok() {
-        return Err(wasm_bindgen::JsValue::from_str("upload failed"));
-    }
-    Ok(())
+async fn delete() -> Result<(), wasm_bindgen::JsValue> {
+    request("DELETE", "/api/wallpaper", None).await.map(drop)
 }
 
-async fn delete() -> Result<(), wasm_bindgen::JsValue> {
+async fn request(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+) -> Result<String, wasm_bindgen::JsValue> {
     let window = web_sys::window().ok_or_else(|| wasm_bindgen::JsValue::from_str("no window"))?;
     let init = web_sys::RequestInit::new();
-    init.set_method("DELETE");
-
-    let request = web_sys::Request::new_with_str_and_init("/api/wallpaper", &init)?;
-    let resp_value =
-        wasm_bindgen_futures::JsFuture::from(window.fetch_with_request(&request)).await?;
-    let resp: web_sys::Response = resp_value.dyn_into()?;
-    if !resp.ok() {
-        return Err(wasm_bindgen::JsValue::from_str("delete failed"));
+    init.set_method(method);
+    if let Some(body) = body {
+        init.set_body(&wasm_bindgen::JsValue::from_str(body));
     }
-    Ok(())
+    let request = web_sys::Request::new_with_str_and_init(url, &init)?;
+    let resp: web_sys::Response =
+        wasm_bindgen_futures::JsFuture::from(window.fetch_with_request(&request))
+            .await?
+            .dyn_into()?;
+    if !resp.ok() {
+        return Err(wasm_bindgen::JsValue::from_str("request failed"));
+    }
+    let text = wasm_bindgen_futures::JsFuture::from(resp.text()?).await?;
+    Ok(text.as_string().unwrap_or_default())
 }

@@ -117,6 +117,7 @@ pub fn Window(
              class:active=move || scene.with_value(|s| s.focused.get() == Some(id))
              class:bare=move || style::state(scene, id).is_some_and(|w| !w.decorated)
              class:popup=move || style::state(scene, id).is_some_and(|w| w.parent.is_some())
+             class:overlay=move || style::state(scene, id).is_some_and(|w| w.overlay.is_some())
              class:maximized=move || style::state(scene, id).is_some_and(|w| w.restore.is_some() || w.snap == Some(SnapZone::Maximize))
              class:snapped=move || style::state(scene, id).is_some_and(|w| w.snap.is_some())
              on:pointerdown=move |_| {

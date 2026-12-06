@@ -48,8 +48,7 @@ impl Applications {
                 {
                     let stem = path
                         .file_stem()
-                        .map(|stem| stem.to_string_lossy().into_owned())
-                        .unwrap_or_default();
+                        .map_or_default(|stem| stem.to_string_lossy().into_owned());
                     found.push((name, exec, icon, stem));
                 }
             }
@@ -119,23 +118,106 @@ impl Applications {
             tracing::warn!(id, "launch request for an unknown application");
             return;
         };
-        let Some((program, arguments)) = argv.split_first() else {
-            tracing::warn!(id, "launch request for an application with no command");
-            return;
-        };
-        // Started from the user's home, not from wherever webland was launched:
-        // a child inherits the compositor's working directory, so every file
-        // dialog in every application would open in the source tree.
-        let home = home();
-        let mut launcher = env.command(std::ffi::OsStr::new(program));
-        launcher.args(arguments);
-        if !home.is_empty() {
-            launcher.current_dir(&home);
+        start_argv(argv, env);
+    }
+}
+
+/// Start the session's autostart entries, as a desktop does at login: the
+/// network applet and the rest of the tray live there, and without them the
+/// tray stayed empty. A user entry hides the system one of the same name.
+pub fn autostart(env: &crate::spawn::Env) {
+    let home = home();
+    let config = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
+    let mut entries = std::collections::BTreeMap::new();
+    for dir in [
+        String::from("/etc/xdg/autostart"),
+        format!("{config}/autostart"),
+    ] {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "desktop") {
+                entries.insert(entry.file_name(), path);
+            }
         }
-        match crate::spawn::start(&mut launcher) {
-            Ok(()) => tracing::info!(?argv, "launched"),
-            Err(err) => tracing::warn!(?argv, %err, "could not launch"),
+    }
+    for path in entries.values() {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if let Some(command) = autostart_exec(&text) {
+            start_argv(&argv(&command, &home), env);
         }
+    }
+}
+
+/// The command an autostart entry runs, if it should run here.
+///
+/// `OnlyShowIn` names desktops, and this is none of them: GNOME's keyring and
+/// accessibility bus ask for GNOME and are left to it.
+fn autostart_exec(text: &str) -> Option<String> {
+    let mut exec = None;
+    let mut in_entry = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        match line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
+            Some(("Exec", value)) if exec.is_none() => exec = Some(value.to_string()),
+            Some(
+                ("Hidden", "true") | ("X-GNOME-Autostart-enabled", "false") | ("OnlyShowIn", _),
+            ) => {
+                return None;
+            }
+            Some(("TryExec", program)) if !installed(program) => return None,
+            _ => {}
+        }
+    }
+    exec.filter(|exec| !exec.is_empty())
+}
+
+/// Whether a program exists, by path or on `$PATH`.
+fn installed(program: &str) -> bool {
+    if program.contains('/') {
+        return Path::new(program).exists();
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).exists()))
+}
+
+/// Start a command line in the session.
+fn start_argv(argv: &[String], env: &crate::spawn::Env) {
+    let Some((program, arguments)) = argv.split_first() else {
+        tracing::warn!("launch request for an application with no command");
+        return;
+    };
+    // Started from the user's home, not from wherever webland was launched:
+    // a child inherits the compositor's working directory, so every file
+    // dialog in every application would open in the source tree.
+    let home = home();
+    let mut launcher = env.command(std::ffi::OsStr::new(program));
+    launcher.args(arguments);
+    if !home.is_empty() {
+        launcher.current_dir(&home);
+    }
+    match crate::spawn::start(&mut launcher) {
+        Ok(()) => tracing::info!(?argv, "launched"),
+        Err(err) => tracing::warn!(?argv, %err, "could not launch"),
+    }
+}
+
+/// Run a shell command in the session, from the user's home like a launch.
+pub fn run(command: &str, env: &crate::spawn::Env) {
+    let mut shell = env.command(std::ffi::OsStr::new("sh"));
+    shell.args(["-c", command]);
+    let home = home();
+    if !home.is_empty() {
+        shell.current_dir(&home);
+    }
+    match crate::spawn::start(&mut shell) {
+        Ok(()) => tracing::info!(%command, "ran"),
+        Err(err) => tracing::warn!(%command, %err, "could not run"),
     }
 }
 
@@ -544,6 +626,20 @@ mod tests {
         assert_eq!(sources(&dirs), Vec::<std::path::PathBuf>::new());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn autostart_skips_what_is_not_for_this_session() {
+        let entry = |body: &str| super::autostart_exec(&format!("[Desktop Entry]\n{body}"));
+        assert_eq!(
+            entry("Exec=nm-applet\nNotShowIn=KDE;GNOME;").as_deref(),
+            Some("nm-applet")
+        );
+        assert_eq!(entry("Exec=keyring\nOnlyShowIn=GNOME;"), None);
+        assert_eq!(entry("Exec=x\nHidden=true"), None);
+        assert_eq!(entry("Exec=x\nX-GNOME-Autostart-enabled=false"), None);
+        assert_eq!(entry("Exec=x\nTryExec=/no/such/program"), None);
+        assert_eq!(entry("Exec=sh\nTryExec=sh").as_deref(), Some("sh"));
     }
 
     #[test]

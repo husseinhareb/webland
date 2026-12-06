@@ -166,6 +166,5 @@ fn input_value(event: &web_sys::Event) -> String {
     event
         .target()
         .and_then(|target| target.dyn_into::<web_sys::HtmlInputElement>().ok())
-        .map(|input| input.value())
-        .unwrap_or_default()
+        .map_or_default(|input| input.value())
 }

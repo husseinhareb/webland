@@ -1,0 +1,18 @@
+# The production service: the release server, installed by `./run.sh install`,
+# serving the page, the API and the socket on one port. Settings from the
+# README's environment table go in `systemctl --user edit webland`.
+#
+# No [Install] section on purpose: it cannot be enabled, so it never starts by
+# itself, only on `systemctl --user start webland`.
+[Unit]
+Description=Webland browser desktop
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/webland-server
+Environment=WEBLAND_WS=127.0.0.1:3030
+Environment=WEBLAND_SITE=%h/.local/share/webland/site
+Environment=WEBLAND_HEADLESS=1
+Restart=on-failure
+RestartSec=3

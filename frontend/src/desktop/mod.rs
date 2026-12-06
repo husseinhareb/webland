@@ -19,6 +19,7 @@ mod menu;
 mod overflow;
 mod panel;
 mod resize;
+mod screenshot;
 mod shell;
 mod stats;
 mod style;

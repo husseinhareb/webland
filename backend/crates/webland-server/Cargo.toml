@@ -27,6 +27,8 @@ axum = { version = "0.8.9", features = ["ws"] }
 pam = "0.7"
 users = "0.8"
 serde = { version = "1.0.229", features = ["derive"] }
+# Serves the built frontend in production, so one process is the whole site.
+tower-http = { version = "0.7.1", features = ["fs"] }
 
 [dev-dependencies]
 # `measure` needs a deadline, and logs in over a bare HTTP request.

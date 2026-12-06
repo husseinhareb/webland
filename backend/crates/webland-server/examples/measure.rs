@@ -93,7 +93,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nth(1)
         .and_then(|arg| arg.parse().ok())
         .unwrap_or(10);
-    let url = std::env::var("WEBLAND_WS_URL").unwrap_or_else(|_| "ws://127.0.0.1:9001".to_string());
+    let url =
+        std::env::var("WEBLAND_WS_URL").unwrap_or_else(|_| "ws://127.0.0.1:9001/ws".to_string());
 
     // Logged in as the greeter does, and the session presented as the browser
     // does.

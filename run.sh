@@ -8,8 +8,9 @@ usage() {
 
   dev       (default) backend + trunk serve, debug
   build     compile backend and frontend in release
-  release   build, then run the release binary + trunk serve --release
+  release   build, then run the release server, which serves the page itself
   run       run existing release artifacts without rebuilding
+  install   build, copy the server and page to ~/.local, install the user unit
   check     fmt, clippy and tests for both halves, plus a wasm build
 
 env: WEBLAND_WS (127.0.0.1:9001), WEBLAND_PORT (3030), WEBLAND_HEADLESS (1),
@@ -38,12 +39,23 @@ build_release() {
   (cd frontend && trunk build --release 2>&1 | strip_emoji)
 }
 
+# One process, the server itself (exec, so it is `webland-server` and not this
+# script), serving the built page, the API and the socket on one port.
 run_release() {
-  echo "frontend http://127.0.0.1:$PORT   backend $WEBLAND_WS"
-  trap 'trap - EXIT INT TERM; kill 0' EXIT INT TERM
-  "$SERVER_BIN" "$@" &
-  (cd frontend && trunk serve --release --no-autoreload --color always --port "$PORT" 2>&1 | strip_emoji) &
-  wait -n
+  WEBLAND_WS="127.0.0.1:$PORT" WEBLAND_SITE=frontend/dist exec "$SERVER_BIN" "$@"
+}
+
+# Copies rather than links: a rebuild in this tree must not change what the
+# running service serves underneath it.
+install_release() {
+  build_release
+  install -Dm755 "$SERVER_BIN" "$HOME/.local/bin/webland-server"
+  rm -rf "$HOME/.local/share/webland/site"
+  mkdir -p "$HOME/.local/share/webland"
+  cp -r frontend/dist "$HOME/.local/share/webland/site"
+  install -Dm644 webland.service "$HOME/.config/systemd/user/webland.service"
+  systemctl --user daemon-reload
+  echo "installed; systemctl --user restart webland to switch over"
 }
 
 case "$cmd" in
@@ -55,9 +67,10 @@ case "$cmd" in
     ;;
   build)   build_release ;;
   release)
-    cargo build --release --manifest-path backend/Cargo.toml -p webland-server
+    build_release
     run_release "$@"
     ;;
+  install) install_release ;;
   run)
     [ -x "$SERVER_BIN" ] && [ -f frontend/dist/index.html ] || {
       echo "no release artifacts; run './run.sh release' first" >&2

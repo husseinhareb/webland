@@ -62,7 +62,8 @@ impl SurfaceRenderer {
             | ServerMessage::Wallpaper { .. }
             | ServerMessage::Notification(_)
             | ServerMessage::NotificationClosed { .. }
-            | ServerMessage::Applications(_) => {}
+            | ServerMessage::Applications(_)
+            | ServerMessage::Screenshot => {}
         }
     }
 

@@ -1,0 +1,38 @@
+# The same checks as `./run.sh check`, so a pull request and a local run agree.
+#
+# Arch Linux because that is what the code is built and run on: the compositor
+# links the system ffmpeg, whose version the `ffmpeg-next` crate has to match,
+# and Arch ships the current one.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: System packages
+        run: >
+          pacman -Syu --noconfirm --needed
+          base-devel git clang pkgconf
+          rust rust-wasm trunk wasm-bindgen
+          ffmpeg pam libxkbcommon mesa libdrm wayland libglvnd
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            backend
+            frontend
+      - name: fmt, clippy, tests, wasm build
+        run: ./run.sh check

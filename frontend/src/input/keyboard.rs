@@ -1,7 +1,7 @@
 //! Keyboard input, listening on the window so keys reach applications without
 //! the canvas needing focus.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use leptos::prelude::*;
@@ -55,13 +55,20 @@ pub fn install(scene: &Scene, transport: &Rc<WebSocketTransport>, latency: &Rc<L
         // derives modifier state from key events alone, exactly as a real
         // keyboard would, so this is the only place the two can drift apart.
         let held: Rc<RefCell<Vec<u32>>> = Rc::new(RefCell::new(Vec::new()));
+        // Whether Super has been pressed with nothing else since.
+        let super_alone = Rc::new(Cell::new(false));
         for (name, press) in [("keydown", Press::Down), ("keyup", Press::Up)] {
             let transport = transport.clone();
             let held = held.clone();
+            let super_alone = super_alone.clone();
             let latency = latency.clone();
             let scene = scene.clone();
             let pending_paste = pending_paste.clone();
             let listener = Closure::<dyn FnMut(KeyboardEvent)>::new(move |event: KeyboardEvent| {
+                // Ahead of the shell check, so a tap in the launcher's search
+                // box closes it again.
+                tap_super(&scene, &super_alone, &event, press);
+
                 // Keys aimed at the shell stay in the shell. The listener is on
                 // the window so that applications get keys without the canvas
                 // needing focus, which also means the launcher's search box
@@ -98,11 +105,12 @@ pub fn install(scene: &Scene, transport: &Rc<WebSocketTransport>, latency: &Rc<L
                 if press == Press::Up && matches!(event.code().as_str(), "AltLeft" | "AltRight") {
                     shortcuts::commit_alt_tab(&scene, &transport);
                 }
-                if shortcuts::claims(&event) {
+                if shortcuts::claims(&scene, &event) {
                     event.prevent_default();
                     shortcuts::handle(&scene, &transport, &event, press);
                     return;
                 }
+                drop_windows_altgr_control(&transport, &held, &event, press);
                 let Some(keycode) = evdev_key(&event.code()) else {
                     return;
                 };
@@ -180,6 +188,68 @@ pub fn install(scene: &Scene, transport: &Rc<WebSocketTransport>, latency: &Rc<L
                 window.add_event_listener_with_callback("blur", listener.as_ref().unchecked_ref());
             listener.forget();
         }
+    }
+}
+
+/// A tap of Super on its own toggles the launcher, as on any desktop. Super
+/// still reaches the client either way, so its chords keep working.
+///
+/// Only in fullscreen, the one place Chromium honours the keyboard lock:
+/// anywhere else, a captured cursor included, the host's own menu takes the key
+/// too, and both would open.
+fn tap_super(scene: &Scene, alone: &Cell<bool>, event: &KeyboardEvent, press: Press) {
+    if !matches!(event.code().as_str(), "MetaLeft" | "MetaRight") {
+        if press == Press::Down {
+            alone.set(false);
+        }
+        return;
+    }
+    if press == Press::Down {
+        alone.set(true);
+    } else if alone.replace(false) && scene.fullscreen.get_untracked() {
+        scene.launcher_open.update(|open| *open = !*open);
+    }
+}
+
+/// How close together Windows presses the two halves of `AltGr`.
+const ALTGR_PAIR_MS: f64 = 50.0;
+
+/// Windows has no `AltGr` key of its own: it presses `ControlLeft` and then
+/// `AltRight`, together, and the browser passes both on. Forwarded as they came,
+/// every `AltGr` character reached the client as a control chord, which types
+/// nothing: `AltGr`+2 on azerty, `~`, arrived as ctrl+`~`. So the control half
+/// is let go the moment the `AltRight` it came with arrives; a control key the
+/// user pressed is never that close to it. The rest of the chord is already
+/// right, since the reconciliation trusts `AltGraph` over ctrl and alt.
+fn drop_windows_altgr_control(
+    transport: &WebSocketTransport,
+    held: &Rc<RefCell<Vec<u32>>>,
+    event: &KeyboardEvent,
+    press: Press,
+) {
+    const CONTROL_LEFT: u32 = 29;
+    thread_local! {
+        static CONTROL_AT: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
+    }
+    if press != Press::Down {
+        return;
+    }
+    match event.code().as_str() {
+        "ControlLeft" => CONTROL_AT.set(event.time_stamp()),
+        "AltRight"
+            if event.time_stamp() - CONTROL_AT.get() < ALTGR_PAIR_MS
+                && held.borrow().contains(&CONTROL_LEFT) =>
+        {
+            send(
+                transport,
+                InputEvent::Key {
+                    keycode: CONTROL_LEFT,
+                    state: Press::Up,
+                },
+            );
+            hold(held, CONTROL_LEFT, Press::Up);
+        }
+        _ => {}
     }
 }
 

@@ -274,6 +274,40 @@ body {
   border-top: 1px solid rgb(255 255 255 / 6%);
 }
 
+/* What is left of a hidden panel: a thin tab on the bottom edge. */
+.panel-reveal {
+  position: fixed;
+  left: 50%;
+  bottom: 0;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 56px;
+  height: 14px;
+  padding: 0;
+  transform: translateX(-50%);
+  border: 1px solid rgb(255 255 255 / 8%);
+  border-bottom: 0;
+  border-radius: 8px 8px 0 0;
+  background: rgb(20 20 27 / 82%);
+  color: #8c8c9a;
+  font-size: 0.6rem;
+  cursor: pointer;
+  opacity: 0.45;
+  z-index: 2147483000;
+  transition: opacity 0.15s, height 0.15s;
+}
+
+.panel-reveal.shown {
+  display: flex;
+}
+
+.panel-reveal:hover {
+  height: 20px;
+  opacity: 1;
+  color: #fff;
+}
+
 #webland-panel .workspaces {
   display: flex;
   gap: 2px;
@@ -436,6 +470,11 @@ body {
   }
 }
 
+#webland-panel .task.dragging {
+  opacity: 0.6;
+  cursor: grabbing;
+}
+
 #webland-panel .task:hover {
   background: rgb(255 255 255 / 7%);
   color: #e6e6ea;
@@ -542,6 +581,27 @@ body {
 
 .window.popup > .titlebar,
 .window.popup > .resize-handle {
+  display: none;
+}
+
+/* A layer surface: slurp's selection, a launcher. Nothing of the shell's own
+   around it, and its transparent pixels show the desktop through. */
+.window.overlay,
+.window.overlay:not(.active) {
+  background: none;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  opacity: 1;
+  transition: none;
+}
+
+.window.overlay > .surface {
+  border-radius: 0;
+}
+
+.window.overlay > .titlebar,
+.window.overlay > .resize-handle {
   display: none;
 }
 
@@ -741,6 +801,11 @@ body {
   white-space: nowrap;
 }
 
+.stats.photon {
+  min-width: 0;
+  margin-left: 1rem;
+}
+
 .stats i {
   font-size: 0.65rem;
   opacity: 0.85;
@@ -810,8 +875,17 @@ body {
   color: #fff;
 }
 
-.wallpaper-file {
-  display: none;
+.wallpaper-browser {
+  display: flex;
+  flex-direction: column;
+  max-height: 16rem;
+  overflow-y: auto;
+}
+
+.wallpaper-browser .overflow-heading {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .overflow-heading {
@@ -859,6 +933,34 @@ body {
   font: 400 0.78rem/1 system-ui, sans-serif;
 }
 
+.overflow-row.stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.3rem;
+  padding: 0.3rem 0.6rem;
+}
+
+.overflow-field.wide {
+  width: auto;
+}
+
+/* A shortcut: the chord, the command it runs, and its remove button. */
+.overflow-row.binding {
+  gap: 0.3rem;
+  padding: 0 0 0 0.6rem;
+  cursor: default;
+}
+
+.overflow-row.binding .overflow-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.overflow-row.binding .overflow-field.chord {
+  flex: 0 0 5.5rem;
+  cursor: pointer;
+}
+
 .overflow-field.narrow {
   width: 3.5rem;
 }
@@ -879,62 +981,6 @@ body {
 .overflow-backdrop {
   position: fixed;
   inset: 0;
-}
-
-.capture-banner {
-  position: fixed;
-  top: 1rem;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 2147483646;
-  display: flex;
-  align-items: center;
-  gap: 0.85rem;
-  padding: 0.45rem 0.9rem 0.45rem 1.1rem;
-  border-radius: 9999px;
-  background: rgba(18, 18, 24, 0.88);
-  backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: 0 0.5rem 2rem rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.05);
-  color: #e6e6ea;
-  font: 500 0.82rem/1.2 system-ui, sans-serif;
-  pointer-events: auto;
-  user-select: none;
-  animation: capture-banner-fade-in 0.2s ease-out;
-}
-
-@keyframes capture-banner-fade-in {
-  from {
-    opacity: 0;
-    transform: translate(-50%, -10px);
-  }
-  to {
-    opacity: 1;
-    transform: translate(-50%, 0);
-  }
-}
-
-.capture-text {
-  font-weight: 500;
-  color: #e2e8f0;
-  letter-spacing: 0.01em;
-}
-
-.capture-release-btn {
-  padding: 0.25rem 0.7rem;
-  border-radius: 9999px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.08);
-  color: #f1f5f9;
-  font: 500 0.75rem/1 system-ui, sans-serif;
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-
-.capture-release-btn:hover {
-  background: rgba(255, 255, 255, 0.18);
-  border-color: rgba(255, 255, 255, 0.3);
-  color: #fff;
 }
 
 /* When pointer lock is active, completely hide the OS host cursor across the entire page */

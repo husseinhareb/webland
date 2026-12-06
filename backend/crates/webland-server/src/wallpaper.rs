@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -164,13 +164,100 @@ pub async fn post_wallpaper(
         .and_then(|v| v.to_str().ok())
         .map(String::from);
 
-    let url = tokio::task::spawn_blocking(move || save(&body, mime.as_deref()))
+    store(&sink, body.to_vec(), mime).await
+}
+
+async fn store(
+    sink: &FrameSink,
+    bytes: Vec<u8>,
+    mime: Option<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let url = tokio::task::spawn_blocking(move || save(&bytes, mime.as_deref()))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     sink.emit(ServerMessage::Wallpaper { url: Some(url) });
     Ok(StatusCode::OK)
+}
+
+const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "svg"];
+/// Same ceiling as the request body limit, so both ways in accept the same files.
+const MAX_BYTES: u64 = 30 * 1024 * 1024;
+
+fn is_image(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| IMAGE_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+#[derive(serde::Deserialize)]
+pub struct Browse {
+    dir: Option<String>,
+}
+
+/// The server's own directories, for picking a wallpaper from this machine
+/// rather than from the browser's. First line is the resolved directory, then
+/// one `d<TAB>name` or `f<TAB>name` per visible subdirectory or image.
+fn list(dir: Option<&str>) -> std::io::Result<String> {
+    let dir = match dir.filter(|d| !d.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| String::from("/"))),
+    }
+    .canonicalize()?;
+
+    let (mut dirs, mut files) = (Vec::new(), Vec::new());
+    for entry in std::fs::read_dir(&dir)? {
+        let path = entry?.path();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let Some(name) = name.filter(|n| !n.starts_with('.') && !n.contains('\n')) else {
+            continue;
+        };
+        // `metadata` follows symlinks, so a linked folder or image still shows.
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_dir() => dirs.push(name),
+            Ok(m) if m.is_file() && is_image(&path) => files.push(name),
+            _ => {}
+        }
+    }
+    dirs.sort_by_key(|n| n.to_lowercase());
+    files.sort_by_key(|n| n.to_lowercase());
+
+    let mut out = dir.to_string_lossy().into_owned();
+    for (kind, names) in [("d", dirs), ("f", files)] {
+        for name in names {
+            out.extend(["\n", kind, "\t", &name]);
+        }
+    }
+    Ok(out)
+}
+
+/// HTTP handler: `GET /api/browse?dir=`
+pub async fn browse(Query(q): Query<Browse>) -> Result<String, (StatusCode, String)> {
+    tokio::task::spawn_blocking(move || list(q.dir.as_deref()))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))
+}
+
+/// HTTP handler: `POST /api/wallpaper/path`, the body being a file on this machine.
+pub async fn post_wallpaper_path(
+    State(sink): State<FrameSink>,
+    body: String,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+        let path = PathBuf::from(body.trim()).canonicalize()?;
+        let too_big = std::fs::metadata(&path)?.len() > MAX_BYTES;
+        if !is_image(&path) || too_big {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        std::fs::read(path)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    store(&sink, bytes, None).await
 }
 
 /// HTTP handler: `DELETE /api/wallpaper`
@@ -191,6 +278,19 @@ mod tests {
         assert_eq!(detect_mime(b"RIFF\0\0\0\0WEBP..."), "image/webp");
         assert_eq!(detect_mime(b"GIF89a..."), "image/gif");
         assert_eq!(detect_mime(b"<svg xmlns=...>"), "image/svg+xml");
+    }
+
+    #[test]
+    fn browse_lists_folders_and_images_only() {
+        let dir = std::env::temp_dir().join(format!("webland-browse-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Sub")).unwrap();
+        for f in ["b.PNG", "a.jpg", "notes.txt", ".hidden.png"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let out = list(dir.to_str()).unwrap();
+        let lines: Vec<_> = out.lines().skip(1).collect();
+        assert_eq!(lines, ["d\tSub", "f\ta.jpg", "f\tb.PNG"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

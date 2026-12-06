@@ -7,13 +7,14 @@ use std::rc::Rc;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
+use webland_core::SurfaceId;
 use webland_protocol::{ClientMessage, ServerMessage, decode, encode};
 
-use crate::latency::Latency;
 use crate::protocol::WebSocketTransport;
-use crate::scene::{Scene, Settings, pixel_ratio};
+use crate::scene::{Scene, Settings, maximized_size, pixel_ratio};
 
-use super::shell::window_size;
+use super::screenshot;
+use super::shell::{screen_size, window_size};
 
 /// Path the protocol socket is served on, proxied to the backend by whatever is
 /// serving the page (see `Trunk.toml`).
@@ -41,11 +42,7 @@ fn backend() -> String {
 }
 
 /// Open the transport and wire it to the scene.
-pub fn connect(
-    status: RwSignal<String>,
-    scene: Scene,
-    latency: Rc<Latency>,
-) -> Option<Rc<WebSocketTransport>> {
+pub fn connect(status: RwSignal<String>, scene: Scene) -> Option<Rc<WebSocketTransport>> {
     let settings = scene.settings;
     let backend = backend();
     let transport = if let Ok(transport) = WebSocketTransport::connect(&backend) {
@@ -66,6 +63,9 @@ pub fn connect(
             && let Ok(frame) = encode(&ClientMessage::Resize {
                 size,
                 scale: pixel_ratio(),
+                screen: screen_size(),
+                maximized: maximized_size(false),
+                framed: maximized_size(true),
             })
         {
             opened.send(&frame);
@@ -155,44 +155,70 @@ pub fn connect(
             }
             return;
         }
-        // A *new* window takes the seat, and only a new one: `SurfaceCreated` is
-        // re-sent for a surface that merely resized, and asking for the focus
-        // again on one of those is read by the compositor as a click outside
-        // whatever menu is open, which took the menu down. Firefox resizes its
-        // window as it opens a context menu, so its own menu died the moment it
-        // appeared. Read before `scene.handle`, while the scene still holds what
-        // it knew before this message.
-        let fresh = match message {
-            ServerMessage::SurfaceCreated(ref created)
-                if created.parent.is_none() && !scene.knows(created.id) =>
-            {
-                Some(created.id)
-            }
-            _ => None,
-        };
-        if let Some(id) = fresh
-            && let Ok(frame) = encode(&ClientMessage::Focus { id })
-        {
-            ack.send(&frame);
+        if matches!(message, ServerMessage::Screenshot) {
+            screenshot::answer(&scene, ack.clone());
+            return;
         }
         let is_frame = matches!(message, ServerMessage::SurfaceFrame(_));
-        // The ack for this frame comes back through `on_presented` above, once
+        // The ack for a frame comes back through `on_presented` above, once
         // the pixels are actually drawn.
-        scene.handle(message);
-        // A new window opens maximized: the compositor configures it at the
-        // whole screen anyway, which floating at the cascade offset leaves
-        // hanging off the bottom. One the tab remembers goes back where it was.
-        if let Some(id) = fresh
-            && !scene.remembers(id)
-        {
-            scene.set_maximized_with_transport(id.0, true, &ack);
-        }
-        if is_frame {
-            status.set(latency.summary().unwrap_or_default());
+        apply(&scene, &ack, message);
+        // Pictures are arriving, so "connected, waiting" is no longer news.
+        if is_frame && !status.with_untracked(String::is_empty) {
+            status.set(String::new());
         }
     }));
 
     Some(transport)
+}
+
+/// Hand a message to the scene, along with the focus and maximize requests
+/// the shell answers it with.
+fn apply(scene: &Scene, ack: &WebSocketTransport, message: ServerMessage) {
+    // A *new* window takes the seat, and only a new one: `SurfaceCreated` is
+    // re-sent for a surface that merely resized, and asking for the focus
+    // again on one of those is read by the compositor as a click outside
+    // whatever menu is open, which took the menu down. Firefox resizes its
+    // window as it opens a context menu, so its own menu died the moment it
+    // appeared. Read before `scene.handle`, while the scene still holds what
+    // it knew before this message.
+    let fresh = match message {
+        ServerMessage::SurfaceCreated(ref created)
+            if created.parent.is_none() && !scene.knows(created.id) =>
+        {
+            Some((created.id, created.floating))
+        }
+        _ => None,
+    };
+    if let Some((id, _)) = fresh
+        && let Ok(frame) = encode(&ClientMessage::Focus { id })
+    {
+        ack.send(&frame);
+    }
+    let focused = matches!(message, ServerMessage::SurfaceDestroyed { .. })
+        .then(|| scene.focused.get_untracked());
+    scene.handle(message);
+    // The focused surface went (slurp, finished selecting) and the scene
+    // chose what is now on top; the seat goes there too, not to whichever
+    // surface the compositor happens to list first.
+    if let Some(before) = focused
+        && let Some(id) = scene
+            .focused
+            .get_untracked()
+            .filter(|&id| before != Some(id))
+        && let Ok(frame) = encode(&ClientMessage::Focus { id: SurfaceId(id) })
+    {
+        ack.send(&frame);
+    }
+    // A new window opens maximized: the compositor configures it at the
+    // whole screen anyway, which floating at the cascade offset leaves
+    // hanging off the bottom. One the tab remembers goes back where it was,
+    // and a dialog or a fixed-size window keeps its own size.
+    if let Some((id, false)) = fresh
+        && !scene.remembers(id)
+    {
+        scene.set_maximized_with_transport(id.0, true, ack);
+    }
 }
 
 /// How long to wait between looks for a backend that has gone away.
@@ -242,6 +268,9 @@ fn follow_window(transport: Rc<WebSocketTransport>, scene: Scene) {
             && let Ok(frame) = encode(&ClientMessage::Resize {
                 size,
                 scale: pixel_ratio(),
+                screen: screen_size(),
+                maximized: maximized_size(false),
+                framed: maximized_size(true),
             })
         {
             transport.send(&frame);

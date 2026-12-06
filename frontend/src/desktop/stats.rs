@@ -16,6 +16,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 
 use crate::protocol::WebSocketTransport;
+use crate::scene::Scene;
 
 /// How often the rate is recomputed. A second: short enough to answer "what did
 /// that just cost", long enough that the number can be read.
@@ -23,9 +24,12 @@ const INTERVAL_MS: i32 = 1000;
 
 #[component]
 pub fn Stats(
+    scene: StoredValue<Scene, LocalStorage>,
     transport: StoredValue<Option<Rc<WebSocketTransport>>, LocalStorage>,
 ) -> impl IntoView {
     let rates = RwSignal::new((0.0, 0.0));
+    let latency = scene.with_value(|scene| scene.latency.clone());
+    let photon = RwSignal::new(None);
     let traffic = transport.with_value(|t| t.as_ref().map(|t| t.traffic()))?;
 
     let clock = || {
@@ -51,6 +55,7 @@ pub fn Stats(
             bytes_per_second(now.0.1.saturating_sub(last.0.1), seconds),
         ));
         last = now;
+        photon.set(latency.summary());
     });
     if let Some(window) = web_sys::window() {
         let _ = window.set_interval_with_callback_and_timeout_and_arguments_0(
@@ -72,6 +77,13 @@ pub fn Stats(
                 }
             }}
         </span>
+        {move || photon.get().map(|(median, worst, samples)| view! {
+            <span class="stats photon" title=format!(
+                "Click-to-photon: {median:.0} ms median, {worst:.0} ms worst ({samples} samples)"
+            )>
+                {format!("{median:.0} ms")}
+            </span>
+        })}
     })
 }
 

@@ -85,6 +85,15 @@ const OUTGOING_CAPACITY: usize = 64;
 /// reading altogether runs out the clock.
 const STALL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Queue a message, waiting up to [`STALL`] for room. `false` once the browser
+/// is gone or has stopped reading.
+async fn send_or_stall(outgoing: &mpsc::Sender<ServerMessage>, message: ServerMessage) -> bool {
+    matches!(
+        tokio::time::timeout(STALL, outgoing.send(message)).await,
+        Ok(Ok(()))
+    )
+}
+
 /// A connected browser: push [`ServerMessage`]s out, pull [`ClientMessage`]s in.
 ///
 /// Encoding/decoding and socket I/O run on background tasks; this handle just
@@ -100,10 +109,7 @@ impl Connection {
     /// Returns `false` once the connection is gone, or has been stalled for
     /// longer than [`STALL`].
     pub async fn send(&self, message: ServerMessage) -> bool {
-        matches!(
-            tokio::time::timeout(STALL, self.outgoing.send(message)).await,
-            Ok(Ok(()))
-        )
+        send_or_stall(&self.outgoing, message).await
     }
 
     /// A handle for pushing messages from somewhere other than the frame loop;
@@ -138,16 +144,20 @@ async fn ws_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
 ) -> Response {
-    ws.on_upgrade(move |socket| {
-        handle_ws(
-            socket,
-            peer,
-            state.sink,
-            state.client,
-            state.tray,
-            state.notifications,
-        )
-    })
+    // Room for a screenshot: a 4K desktop is 33 MB of RGBA before deflate, and
+    // a photo wallpaper barely deflates. Axum's default frame is 16 MiB.
+    ws.max_frame_size(64 << 20)
+        .max_message_size(64 << 20)
+        .on_upgrade(move |socket| {
+            handle_ws(
+                socket,
+                peer,
+                state.sink,
+                state.client,
+                state.tray,
+                state.notifications,
+            )
+        })
 }
 
 async fn handle_ws(
@@ -289,7 +299,38 @@ async fn serve_connection(
     // Subscribed once there is somewhere to put the frames:
     // a subscription nobody reads from fills up and reports
     // a lag that costs everyone a keyframe.
+    //
+    // Pumped on a task of its own. Waiting for room for a frame in the same
+    // loop that reads input stopped reading input whenever the link backed up,
+    // so a key-up arrived late enough for the client to auto-repeat the key,
+    // and a click landed seconds after it was made.
     let mut frames = sink.subscribe();
+    let to_browser = connection.sender();
+    let mut pump = tokio::spawn(async move {
+        loop {
+            match frames.recv().await {
+                Ok(message) => {
+                    if !send_or_stall(&to_browser, message).await {
+                        tracing::warn!(%peer, "browser stopped reading; dropping it");
+                        return;
+                    }
+                }
+                // The broadcast queue overflowed and messages
+                // were lost, and not only frames: a keyframe
+                // would re-send every window still open, but
+                // not undo one that closed, so a lost
+                // `SurfaceDestroyed` left a dead window on the
+                // page for good. Dropping the browser costs it
+                // a reload, which the page does by itself, and
+                // rebuilds everything it holds from scratch.
+                Err(broadcast::error::RecvError::Lagged(dropped)) => {
+                    tracing::warn!(%peer, dropped, "browser fell too far behind; dropping it");
+                    return;
+                }
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
     loop {
         tokio::select! {
             incoming = connection.recv() => match incoming {
@@ -337,29 +378,10 @@ async fn serve_connection(
                 }
                 None => break,
             },
-            frame = frames.recv() => match frame {
-                Ok(message) => {
-                    if !connection.send(message).await {
-                        tracing::warn!(%peer, "browser stopped reading; dropping it");
-                        break;
-                    }
-                }
-                // The broadcast queue overflowed and messages
-                // were lost, and not only frames: a keyframe
-                // would re-send every window still open, but
-                // not undo one that closed, so a lost
-                // `SurfaceDestroyed` left a dead window on the
-                // page for good. Dropping the browser costs it
-                // a reload, which the page does by itself, and
-                // rebuilds everything it holds from scratch.
-                Err(broadcast::error::RecvError::Lagged(dropped)) => {
-                    tracing::warn!(%peer, dropped, "browser fell too far behind; dropping it");
-                    break;
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
+            _ = &mut pump => break,
         }
     }
+    pump.abort();
     tracing::info!(%peer, "browser disconnected");
 }
 
@@ -370,12 +392,16 @@ async fn serve_connection(
 /// `wl_surface.frame` (Decision 3), is forwarded to the compositor on `client`.
 /// Enabled via the `WEBLAND_WS` env var so it never interferes with the window.
 /// Every request but the login has to carry one of `auth`'s sessions.
+///
+/// With `site`, the built frontend is served from it too, to anyone: the page
+/// has to load for the greeter to be shown, and holds nothing of the desktop.
 pub fn spawn_server(
     listener: std::net::TcpListener,
     sink: FrameSink,
     client: mpsc::UnboundedSender<ClientMessage>,
     bus: Option<String>,
     auth: std::sync::Arc<crate::auth::Auth>,
+    site: Option<std::path::PathBuf>,
 ) {
     let spawned = std::thread::Builder::new()
         .name("webland-ws".to_owned())
@@ -424,12 +450,16 @@ pub fn spawn_server(
 
                 let app = Router::new()
                     .route("/ws", get(ws_handler))
-                    .route("/", get(ws_handler))
                     .route(
                         "/api/wallpaper",
                         get(crate::wallpaper::get_wallpaper)
                             .post(crate::wallpaper::post_wallpaper)
                             .delete(crate::wallpaper::delete_wallpaper),
+                    )
+                    .route("/api/browse", get(crate::wallpaper::browse))
+                    .route(
+                        "/api/wallpaper/path",
+                        axum::routing::post(crate::wallpaper::post_wallpaper_path),
                     )
                     .route(
                         "/wallpaper",
@@ -453,6 +483,13 @@ pub fn spawn_server(
                         "/api/login",
                         axum::routing::post(crate::auth::login).with_state(auth),
                     )
+                    // Not a route, so the session check above never sees it.
+                    .fallback_service(site.map_or_else(
+                        || axum::routing::any(|| async { axum::http::StatusCode::NOT_FOUND }),
+                        |site| {
+                            axum::routing::get_service(tower_http::services::ServeDir::new(site))
+                        },
+                    ))
                     .layer(DefaultBodyLimit::max(30 * 1024 * 1024))
                     // Outermost, so no other page's request reaches anything.
                     .layer(axum::middleware::from_fn(crate::auth::same_origin_only))
@@ -508,6 +545,42 @@ mod tests {
         assert!(connection.send(cursor()).await);
     }
 
+    /// Input keeps flowing while the browser is not taking frames: a key-up
+    /// held behind a full frame queue reaches the client late enough for it to
+    /// auto-repeat the key.
+    #[tokio::test]
+    async fn input_is_not_held_behind_a_full_frame_queue() {
+        let (outgoing, _unread) = mpsc::channel(super::OUTGOING_CAPACITY);
+        let (input, incoming) = mpsc::unbounded_channel();
+        let (client_tx, mut client_rx) = mpsc::unbounded_channel();
+        let sink = FrameSink::new();
+        tokio::spawn(super::serve_connection(
+            Connection { outgoing, incoming },
+            "127.0.0.1:1".parse().unwrap(),
+            sink.clone(),
+            client_tx,
+            None,
+            None,
+        ));
+        // Let it subscribe, then bury it in frames nobody reads.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        for _ in 0..super::OUTGOING_CAPACITY * 2 {
+            sink.emit(ServerMessage::Cursor {
+                name: String::from("default"),
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let key = ClientMessage::Input(InputEvent::Key {
+            keycode: 30,
+            state: webland_protocol::Press::Up,
+        });
+        input.send(key.clone()).unwrap();
+        let forwarded =
+            tokio::time::timeout(std::time::Duration::from_millis(500), client_rx.recv()).await;
+        assert_eq!(forwarded.ok().flatten(), Some(key));
+    }
+
     /// Accept one connection and finish its handshake, as the server loop does.
     async fn accept(listener: &TcpListener) -> Connection {
         let (stream, peer) = listener.accept().await.unwrap();
@@ -537,7 +610,10 @@ mod tests {
             },
             parent: None,
             decorated: true,
+            floating: false,
+            transient_for: None,
             scale: 120,
+            overlay: None,
         });
         sink.emit(frame.clone());
 
@@ -566,7 +642,7 @@ mod tests {
         let session = auth.open().unwrap();
         // No bus: this test is about the socket, and a tray would only put a
         // watcher on somebody else's session.
-        spawn_server(listener, FrameSink::new(), client_tx, None, auth);
+        spawn_server(listener, FrameSink::new(), client_tx, None, auth, None);
 
         let silent = tokio::net::TcpStream::connect(addr).await.unwrap();
 
@@ -591,7 +667,7 @@ mod tests {
         let (client_tx, _client_rx) = mpsc::unbounded_channel();
         let auth = std::sync::Arc::new(crate::auth::Auth::new().unwrap());
         let session = auth.open().unwrap();
-        spawn_server(listener, FrameSink::new(), client_tx, None, auth);
+        spawn_server(listener, FrameSink::new(), client_tx, None, auth, None);
 
         let shorter = &session[1..];
         let longer = format!("{session}0");
@@ -651,7 +727,10 @@ mod tests {
                     },
                     parent: None,
                     decorated: true,
+                    floating: false,
+                    transient_for: None,
                     scale: 120,
+                    overlay: None,
                 }))
                 .await;
             input

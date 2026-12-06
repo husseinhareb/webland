@@ -19,7 +19,7 @@ pub fn state(scene: StoredValue<Scene, LocalStorage>, id: u64) -> Option<WindowS
 }
 
 pub fn title(scene: StoredValue<Scene, LocalStorage>, id: u64) -> String {
-    state(scene, id).map(|w| w.title).unwrap_or_default()
+    state(scene, id).map_or_default(|w| w.title)
 }
 
 /// The window frame's box.
@@ -37,6 +37,15 @@ pub fn frame(scene: StoredValue<Scene, LocalStorage>, id: u64, workspace: u32) -
         return String::new();
     };
     let ratio = pixel_ratio();
+    // Over everything but the shell's own layers, on whichever workspace is up.
+    if let Some((x, y)) = window.overlay {
+        return format!(
+            "left:{}px; top:{}px; z-index:2147480000; width:{}px;",
+            f64::from(x) / ratio,
+            f64::from(y) / ratio,
+            f64::from(window.width) / ratio,
+        );
+    }
     // A popup hangs off the window that opened it: placed where that window is
     // now, not where it was when the client asked, and hidden whenever its
     // parent is. Read reactively, so dragging the parent drags the menu with it.

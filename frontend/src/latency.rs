@@ -59,9 +59,9 @@ impl Latency {
         Some(elapsed)
     }
 
-    /// Median and worst of the recent samples, for display.
+    /// Median and worst of the recent samples, and how many there are.
     #[must_use]
-    pub fn summary(&self) -> Option<String> {
+    pub fn summary(&self) -> Option<(f64, f64, usize)> {
         let samples = self.samples.borrow();
         if samples.is_empty() {
             return None;
@@ -70,10 +70,7 @@ impl Latency {
         sorted.sort_by(f64::total_cmp);
         let median = sorted[sorted.len() / 2];
         let worst = *sorted.last()?;
-        Some(format!(
-            "click-to-photon {median:.0} ms median, {worst:.0} ms worst ({} samples)",
-            sorted.len()
-        ))
+        Some((median, worst, sorted.len()))
     }
 }
 

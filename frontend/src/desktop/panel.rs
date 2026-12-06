@@ -53,13 +53,24 @@ pub fn Panel(
         scene.with_value(|s| s.show_toast(format!("Workspace {}", n + 1), None));
     };
 
+    refit_when_toggled(settings.hide_panel);
+
     view! {
         {move || {
             open.get().then(|| {
                 view! { <div class="launcher-backdrop" on:pointerdown=move |_| open.set(false) /> }
             })
         }}
-        <footer id="webland-panel">
+        <button
+            class="panel-reveal"
+            class:shown=move || settings.hide_panel.get()
+            title="Show the bottom bar"
+            aria-label="Show the bottom bar"
+            on:pointerdown=move |_| settings.hide_panel.set(false)
+        >
+            <i class="fa-solid fa-chevron-up"></i>
+        </button>
+        <footer id="webland-panel" style:display=move || if settings.hide_panel.get() { "none" } else { "" }>
             <button
                 class="launch"
                 class:active=move || open.get()
@@ -93,9 +104,9 @@ pub fn Panel(
             <SystemTray scene=scene transport=transport />
             // Hidden, not unmounted: the stats keep an interval of their own.
             <span style:display=move || if settings.show_stats.get() { "" } else { "none" }>
-                <Stats transport=transport />
+                <Stats scene=scene transport=transport />
             </span>
-            <Overflow scene=scene />
+            <Overflow scene=scene transport=transport />
             <span class="clock">
                 {move || {
                     let (hours, minutes) = clock.get();
@@ -107,8 +118,37 @@ pub fn Panel(
                     }
                 }}
             </span>
+            <button
+                class="panel-btn"
+                title="Hide the bottom bar"
+                aria-label="Hide the bottom bar"
+                on:pointerdown=move |_| {
+                    open.set(false);
+                    settings.hide_panel.set(true);
+                }
+            >
+                <i class="fa-solid fa-chevron-down"></i>
+            </button>
         </footer>
     }
+}
+
+/// The desktop's usable height is the panel's, so what is maximized or snapped
+/// has to be fitted again once the panel has appeared or gone. The resize
+/// handler does exactly that; a window resizing is the same event.
+fn refit_when_toggled(hidden: RwSignal<bool>) {
+    Effect::new(move |first: Option<()>| {
+        hidden.track();
+        if first.is_some() {
+            request_animation_frame(|| {
+                if let (Some(window), Ok(event)) =
+                    (web_sys::window(), web_sys::Event::new("resize"))
+                {
+                    let _ = window.dispatch_event(&event);
+                }
+            });
+        }
+    });
 }
 
 /// Wall clock as hours and minutes, for the panel.

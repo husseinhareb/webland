@@ -19,6 +19,6 @@ backend = "http://127.0.0.1:9001/api"
 rewrite = "/api"
 
 [[proxy]]
-backend = "ws://127.0.0.1:9001"
+backend = "ws://127.0.0.1:9001/ws"
 ws = true
 rewrite = "/ws"

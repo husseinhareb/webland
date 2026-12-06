@@ -1,4 +1,5 @@
-//! Webland server: hosts the compositor and (later) serves the browser frontend.
+//! Webland server: hosts the compositor and, in production, serves the browser
+//! frontend (`WEBLAND_SITE`).
 //!
 //! Phase 2 (in progress): a WebSocket transport carries `webland-protocol`
 //! frames from the compositor to the browser, and carries input and frame acks
@@ -36,12 +37,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|value| value.parse::<std::net::SocketAddr>().ok())
     {
         let auth = std::sync::Arc::new(auth::Auth::new()?);
-        // The page is served on its own port (trunk's, by default).
-        let page = std::env::var("WEBLAND_PORT").unwrap_or_else(|_| String::from("3030"));
-        tracing::info!(
-            "open http://127.0.0.1:{page}/ and log in as {}",
-            auth.user()
-        );
+        // The built frontend, served from here in production. Without it the
+        // page is someone else's to serve: trunk's, on its own port, in
+        // development.
+        let site = std::env::var_os("WEBLAND_SITE").map(std::path::PathBuf::from);
+        let page = if site.is_some() {
+            addr.to_string()
+        } else {
+            let port = std::env::var("WEBLAND_PORT").unwrap_or_else(|_| String::from("3030"));
+            format!("127.0.0.1:{port}")
+        };
+        tracing::info!("open http://{page}/ and log in as {}", auth.user());
         let sink = transport::FrameSink::new();
         let (client_tx, mut client_rx) = tokio::sync::mpsc::unbounded_channel();
         transport::spawn_server(
@@ -50,6 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             client_tx,
             bus.as_ref().map(|bus| bus.address().to_owned()),
             auth,
+            site,
         );
 
         let on_frame = Box::new(move |message| sink.emit(message)) as Box<dyn Fn(_)>;

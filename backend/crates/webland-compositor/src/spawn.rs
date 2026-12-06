@@ -14,9 +14,10 @@
 //! because the tray has to watch the same bus applications register their icons
 //! on, and a bus this module kept to itself would leave those two looking in
 //! different places.
-//! It is also what gets the keyring and polkit prompters onto our display: the
-//! bus activates them itself, and they inherit this environment like any other
-//! child.
+//! It is also what gets the file chooser portal and the keyring and polkit
+//! prompters onto our display: the bus activates them itself, so they are its
+//! children rather than ours, and it hands them the display it was told about
+//! (see [`Env::new`]).
 //!
 //! `DISPLAY` gets the same treatment for the same reason. Inheriting the host's
 //! meant that with no `XWayland` running, an X client started here connected to
@@ -66,12 +67,47 @@ impl Env {
     /// The bus belongs to the caller rather than to this type: the tray has to
     /// watch the same one applications register on, so the session starts it
     /// once and hands it to both.
+    ///
+    /// The bus is told too, for the services it starts by itself.
     #[must_use]
     pub fn new(display: &OsStr, xdisplay: Option<u32>, bus: Option<&Bus>) -> Self {
-        Self {
+        let env = Self {
             display: display.to_os_string(),
             xdisplay,
             bus: bus.map(|bus| bus.address.clone()),
+        };
+        env.export_to_bus();
+        env
+    }
+
+    /// Give the bus this session's display, for what it activates by itself.
+    ///
+    /// An activated service gets the bus's own environment, not ours, and the
+    /// bus started before our display existed. Without this a save dialog,
+    /// drawn by the file chooser portal, opened on whatever display the host
+    /// had (or GTK's default, `wayland-0`) instead of in the browser.
+    fn export_to_bus(&self) {
+        if self.bus.is_none() {
+            return;
+        }
+        let mut names = vec!["WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "PULSE_SINK"];
+        if self.xdisplay.is_some() {
+            names.push("DISPLAY");
+        }
+        // Names alone: the tool reads the values from its own environment,
+        // which `command` has just set to ours.
+        let updated = self
+            .command(OsStr::new("dbus-update-activation-environment"))
+            .args(names)
+            .status();
+        if !updated
+            .as_ref()
+            .is_ok_and(std::process::ExitStatus::success)
+        {
+            tracing::warn!(
+                ?updated,
+                "session bus not told our display; dialogs may open on the host"
+            );
         }
     }
 
@@ -133,8 +169,12 @@ impl Bus {
     /// arrives on its stdout as a single line before anything else is written.
     #[must_use]
     pub fn start() -> Option<Self> {
+        // Without the host's display: what the bus activates before it is told
+        // ours (`Env::new`) should fail to show rather than show on the host.
         let mut child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--print-address"])
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
             .stdout(Stdio::piped())
             .spawn()
             .inspect_err(|err| tracing::warn!(%err, "could not start dbus-daemon"))
