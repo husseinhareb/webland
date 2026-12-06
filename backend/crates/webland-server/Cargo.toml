@@ -24,7 +24,7 @@ webland-protocol.workspace = true
 axum = { version = "0.8.9", features = ["ws"] }
 # The greeter checks the user's own password through PAM, as a console login
 # does; `users` names who that is, and `serde` reads the form it is sent in.
-pam = "0.7"
+pam = "0.8"
 users = "0.8"
 serde = { version = "1.0.229", features = ["derive"] }
 # Serves the built frontend in production, so one process is the whole site.
