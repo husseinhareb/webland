@@ -9,7 +9,7 @@ use wasm_bindgen::closure::Closure;
 use webland_core::SurfaceId;
 use webland_protocol::Notification;
 
-use super::{Scene, SnapZone, Toast};
+use super::{Scene, SnapZone, Toast, geometry};
 
 impl Scene {
     /// Put a window above the others. Browser state; the compositor is not told.
@@ -59,7 +59,19 @@ impl Scene {
             match (maximized, window.restore) {
                 (true, None) => {
                     if window.floating.is_none() {
-                        window.floating = Some((window.x, window.y, window.width, window.height));
+                        // One that already fills the screen, as every new
+                        // window does, came back just as big and hung off the
+                        // edges, its titlebar buttons out of reach.
+                        let (width, height) =
+                            geometry::frame_size(window.width, window.height, window.decorated);
+                        let (screen_width, screen_height) = geometry::desktop_bounds();
+                        window.floating = Some(
+                            if width >= screen_width * 0.9 && height >= screen_height * 0.9 {
+                                geometry::restored_box(window.decorated)
+                            } else {
+                                (window.x, window.y, window.width, window.height)
+                            },
+                        );
                     }
                     window.restore = Some((window.x, window.y));
                     window.snap = Some(SnapZone::Maximize);
@@ -138,22 +150,6 @@ impl Scene {
         })
     }
 
-    /// Send a window to another workspace, and follow it there.
-    ///
-    /// Following matters: a window that vanishes because it was dropped
-    /// somewhere the user is not looking reads as having been closed.
-    pub fn send_to_workspace(&self, id: u64, workspace: u32) {
-        self.windows.update(|ws| {
-            if let Some(window) = ws.iter_mut().find(|w| w.id == id) {
-                window.workspace = workspace;
-                // A window arriving somewhere hidden is not what "send this
-                // there" means.
-                window.minimized = false;
-            }
-        });
-        self.workspace.set(workspace);
-    }
-
     /// Set a window's box and position while a resize handle is being dragged.
     ///
     /// Only the box and origin. The canvas bitmap keeps the size the client last
@@ -196,6 +192,15 @@ impl Scene {
     #[must_use]
     pub fn remembers(&self, id: SurfaceId) -> bool {
         self.remembered.borrow().contains_key(&id.0)
+    }
+
+    /// How the window was snapped or maximized before a reload, if it was.
+    #[must_use]
+    pub fn remembered_snap(&self, id: SurfaceId) -> Option<SnapZone> {
+        self.remembered
+            .borrow()
+            .get(&id.0)
+            .and_then(|placement| placement.snap)
     }
 
     /// Whether a surface is currently visible on screen (not minimized and on the active workspace).

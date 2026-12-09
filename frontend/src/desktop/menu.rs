@@ -29,7 +29,9 @@ pub fn TitlebarMenu(
     };
     let minimize = move |event: PointerEvent| {
         dismiss(&event);
-        scene.with_value(|s| s.set_minimized(id, true));
+        if let Some(transport) = transport.get_value() {
+            scene.with_value(|s| s.minimize(id, &transport));
+        }
     };
     let maximize = move |event: PointerEvent| {
         dismiss(&event);
@@ -76,7 +78,9 @@ pub fn TitlebarMenu(
                                             class:active=move || current.get() == n
                                             on:pointerdown=move |e: PointerEvent| {
                                                 dismiss(&e);
-                                                scene.with_value(|s| s.send_to_workspace(id, n));
+                                                if let Some(transport) = transport.get_value() {
+                                                    scene.with_value(|s| s.send_to_workspace(id, n, &transport));
+                                                }
                                             }
                                         >
                                             {(n + 1).to_string()}

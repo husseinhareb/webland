@@ -38,6 +38,13 @@ use ffmpeg_next::ffi::{
     avfilter_init_str, avfilter_link,
 };
 
+/// Frames between forced keyframes. The socket is reliable and a browser that
+/// joins, resizes or loses its decoder asks for a keyframe itself, so a periodic
+/// one buys nothing but bytes: at 120 it was every 2 s, 11.5% of a scrolling
+/// terminal's bandwidth, and 2 MB at 4K. Only frames that are encoded count, so
+/// an idle surface never reaches it.
+const GOP_FRAMES: i32 = 3600;
+
 /// What came back from a call to the encoder.
 #[derive(Debug)]
 pub enum Encoded {
@@ -316,7 +323,7 @@ impl Encoder {
             // browser cannot show until the next one arrives is a frame of
             // added latency on every interaction.
             c.max_b_frames = 0;
-            c.gop_size = 120;
+            c.gop_size = GOP_FRAMES;
             c.flags |= AV_CODEC_FLAG_LOW_DELAY.cast_signed();
             c.hw_frames_ctx = av_buffer_ref(frames);
             if c.hw_frames_ctx.is_null() {

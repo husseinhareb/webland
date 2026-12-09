@@ -60,7 +60,9 @@ pub fn Titlebar(
     };
     let minimize = move |event: PointerEvent| {
         event.stop_propagation();
-        scene.with_value(|scene| scene.set_minimized(id, true));
+        if let Some(transport) = transport.get_value() {
+            scene.with_value(|scene| scene.minimize(id, &transport));
+        }
     };
     let maximize = move |event: PointerEvent| {
         event.stop_propagation();

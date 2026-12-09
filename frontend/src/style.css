@@ -66,8 +66,9 @@ body {
   font-weight: 600;
 }
 
+/* Dimmed by its border and title only: translucency showed every window
+   beneath through it, text and all. */
 .window:not(.active) {
-  opacity: 0.94;
   border-color: #24242c;
 }
 
@@ -561,13 +562,10 @@ body {
   display: none;
 }
 
-/* Snapped windows disable resize handles. */
+/* A half-snapped window keeps its handles: dragging one makes it a floating
+   window at that size (see `start_active_resize`). */
 .window.snapped {
   border-radius: 0.35rem;
-}
-
-.window.snapped > .resize-handle {
-  display: none;
 }
 
 /* A popup is the client's own surface, shadow, corners and all: the shell has

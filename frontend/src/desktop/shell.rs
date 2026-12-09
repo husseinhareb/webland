@@ -3,6 +3,7 @@
 
 #![allow(clippy::too_many_lines)]
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use leptos::html::Main;
@@ -125,6 +126,42 @@ pub fn Desktop() -> impl IntoView {
                 });
             });
         }
+    });
+
+    // Tell the compositor which surfaces nobody can see, so it can idle them.
+    // Tracked on the window list and the workspace, which is every way a window
+    // is hidden or comes back; it re-runs on every pixel of a drag, so what it
+    // remembers is the last state sent and it says nothing unless one changed.
+    // A page says so for every window it learns of, visible or not, because the
+    // compositor keeps what the last page told it and decoders ask for keyframes
+    // mid-session, so nothing on its side can tell a new page from a busy one.
+    Effect::new(move |sent: Option<HashMap<u64, bool>>| {
+        let mut sent = sent.unwrap_or_default();
+        let Some(transport) = transport.get_value() else {
+            return sent;
+        };
+        scene.with_value(|s| {
+            let _ = s.workspace.get();
+            let ids: Vec<u64> = s
+                .windows
+                .with(|windows| windows.iter().map(|w| w.id).collect());
+            for id in ids {
+                let visible = s.is_visible(SurfaceId(id));
+                if sent.insert(id, visible) != Some(visible)
+                    && let Ok(frame) = encode(&ClientMessage::SurfaceVisible {
+                        id: SurfaceId(id),
+                        visible,
+                    })
+                {
+                    transport.send(&frame);
+                }
+            }
+            sent.retain(|id, _| {
+                s.windows
+                    .with_untracked(|ws| ws.iter().any(|w| w.id == *id))
+            });
+        });
+        sent
     });
 
     let drag = drag::ClientDrag::new(scene, transport);

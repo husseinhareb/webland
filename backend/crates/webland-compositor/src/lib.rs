@@ -229,6 +229,11 @@ pub struct Webland {
     /// Move, maximize and minimize asked for by a client's own titlebar, waiting
     /// to go to the browser, which owns where windows sit.
     requests: Vec<(ObjectId, WindowRequest)>,
+    /// An X window just raised, and until when to wait for X to say it has
+    /// restacked it: see [`Webland::raise_x11`].
+    x11_restack: Option<(X11Surface, std::time::Instant)>,
+    /// Browser input waiting behind `x11_restack`, oldest first.
+    held_input: Vec<InputEvent>,
     /// Open popups (menus, tooltips, combobox lists) oldest first, so a
     /// submenu always follows the menu it came from.
     popups: Vec<PopupSurface>,
@@ -831,17 +836,33 @@ fn inject_input(
             ));
             let dx = location.x - state.pointer_location.x;
             let dy = location.y - state.pointer_location.y;
+            let grabbed = pointer.is_grabbed();
+            // The browser sends one ahead of every click and wheel notch, mostly
+            // where the pointer already is. Passed on, Xwayland sends it from
+            // its absolute pointer device and the scroll from its relative one,
+            // and GTK takes each switch as a new start and drops the notch.
+            if dx == 0.0
+                && dy == 0.0
+                && !grabbed
+                && pointer.current_focus().as_ref() == Some(surface)
+            {
+                return;
+            }
             state.pointer_location = location;
             // The single surface sits at the origin: surface-local == compositor.
-            pointer.motion(
-                state,
-                Some((surface.clone(), (0.0, 0.0).into())),
-                &MotionEvent {
-                    location,
-                    serial,
-                    time,
-                },
-            );
+            let focus = Some((surface.clone(), (0.0, 0.0).into()));
+            let motion = MotionEvent {
+                location,
+                serial,
+                time,
+            };
+            pointer.motion(state, focus.clone(), &motion);
+            // A menu's grab outlives the menu until the next motion, which ends
+            // it and is dropped, the pointer put back where it last was: the
+            // click after a menu closed landed there instead of where aimed.
+            if grabbed && !pointer.is_grabbed() {
+                pointer.motion(state, focus, &motion);
+            }
             if dx != 0.0 || dy != 0.0 {
                 pointer.relative_motion(
                     state,
@@ -999,6 +1020,12 @@ const INITIAL_FRAME_CREDIT: i32 = 2;
 /// sent, and no ack can arrive, a deadlock).
 const IDLE_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How often a hidden surface (minimized, or on another workspace) is sent a
+/// frame: the browser says which are hidden (`ClientMessage::SurfaceVisible`)
+/// and they idle at two a second, enough to stay current without costing the
+/// encoder, the socket or the decoder what a visible window does.
+const HIDDEN_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The frame interval the pipe is sized against, and the tick until the
 /// browser measures its own (`ClientMessage::RefreshRate`): 60Hz.
 const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_667);
@@ -1039,6 +1066,10 @@ struct FrameClock {
     sent: std::collections::VecDeque<std::time::Instant>,
     /// Smoothed round trip to the browser and back.
     round_trip: std::time::Duration,
+    /// Nobody can see this surface: see [`HIDDEN_FRAME_INTERVAL`].
+    hidden: bool,
+    /// When the last frame went out, for pacing a hidden surface.
+    last_send: Option<std::time::Instant>,
 }
 
 impl FrameClock {
@@ -1048,11 +1079,14 @@ impl FrameClock {
             last_tick: std::time::Instant::now(),
             sent: std::collections::VecDeque::new(),
             round_trip: std::time::Duration::ZERO,
+            hidden: false,
+            last_send: None,
         }
     }
 
     /// A frame went out; remember when, so its ack can be timed.
     fn on_send(&mut self, now: std::time::Instant) {
+        self.last_send = Some(now);
         // Bounded: a browser that stops acking must not grow this without end.
         if self.sent.len() >= MAX_FRAME_CREDIT as usize * 4 {
             self.sent.pop_front();
@@ -1093,6 +1127,14 @@ impl FrameClock {
 
     /// Whether the browser has room for another frame of this surface.
     fn has_room(&mut self, now: std::time::Instant) -> bool {
+        // Whatever the acks say, a surface nobody sees is paced by the clock.
+        if self.hidden
+            && self
+                .last_send
+                .is_some_and(|sent| now.saturating_duration_since(sent) < HIDDEN_FRAME_INTERVAL)
+        {
+            return false;
+        }
         while self
             .sent
             .front()
@@ -1863,7 +1905,7 @@ fn drain_client(
     let Some(poll) = poll_client.as_mut() else {
         return;
     };
-    let mut events = Vec::new();
+    let mut events = std::mem::take(&mut state.held_input);
     let mut focus_changed = false;
     let mut resize = None;
     let mut closing = Vec::new();
@@ -1877,6 +1919,11 @@ fn drain_client(
             ClientMessage::FramePresented { id } => {
                 if let Some(tracked) = known.values_mut().find(|tracked| tracked.id == id) {
                     tracked.clock.on_ack(std::time::Instant::now());
+                }
+            }
+            ClientMessage::SurfaceVisible { id, visible } => {
+                if let Some(tracked) = known.values_mut().find(|tracked| tracked.id == id) {
+                    tracked.clock.hidden = !visible;
                 }
             }
             ClientMessage::RequestKeyframe => {
@@ -2105,7 +2152,21 @@ fn drain_client(
             keyboard.set_focus(state, Some(focus), SERIAL_COUNTER.next_serial());
         }
     }
-    for event in events {
+    let mut events = events.into_iter();
+    while let Some(event) = events.next() {
+        // X hands a click to whichever X window is on top at that point, and it
+        // reads input it already has before the restack the raise asked for:
+        // the click that came with a pointer onto another X window went to the
+        // one that had been on top. So input waits for X to confirm.
+        if state
+            .x11_restack
+            .as_ref()
+            .is_some_and(|(_, until)| std::time::Instant::now() < *until)
+        {
+            state.held_input.push(event);
+            state.held_input.extend(events);
+            break;
+        }
         // The pointer follows the cursor. A motion or a wheel names the
         // surface the browser delivered it to, which is the window under the
         // cursor and not necessarily the focused one, sending it to the focus
@@ -2730,6 +2791,8 @@ pub fn run_winit(
         announce_applications: false,
         server_decorated: HashSet::new(),
         requests: Vec::new(),
+        x11_restack: None,
+        held_input: Vec::new(),
         popups: Vec::new(),
         popup_manager: PopupManager::default(),
         dh: dh.clone(),
@@ -3031,6 +3094,8 @@ pub fn run_headless(
         announce_applications: false,
         server_decorated: HashSet::new(),
         requests: Vec::new(),
+        x11_restack: None,
+        held_input: Vec::new(),
         popups: Vec::new(),
         popup_manager: PopupManager::default(),
         dh: dh.clone(),
@@ -3221,8 +3286,8 @@ fn tell_scale(surface: &WlSurface, scale: f64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameClock, IDLE_FRAME_INTERVAL, INITIAL_FRAME_CREDIT, MAX_FRAME_CREDIT, STALE_FRAME,
-        ancestry, changed_region, clip, crop, pointer_surface,
+        FrameClock, HIDDEN_FRAME_INTERVAL, IDLE_FRAME_INTERVAL, INITIAL_FRAME_CREDIT,
+        MAX_FRAME_CREDIT, STALE_FRAME, ancestry, changed_region, clip, crop, pointer_surface,
     };
     use std::time::{Duration, Instant};
     use webland_core::{Point, Rect, Size, SurfaceId};
@@ -3375,6 +3440,22 @@ mod tests {
         assert!(!clock.has_room(now));
         clock.on_ack(now);
         assert!(clock.has_room(now));
+    }
+
+    #[test]
+    fn frame_clock_idles_a_hidden_surface_however_fast_it_is_acked() {
+        let start = Instant::now();
+        let mut clock = FrameClock::new();
+        clock.hidden = true;
+        clock.on_send(start);
+        clock.on_ack(start);
+        // Acked at once, so the pipe is empty, and still nothing until the
+        // hidden interval has passed.
+        assert!(!clock.has_room(start + HIDDEN_FRAME_INTERVAL / 2));
+        assert!(clock.has_room(start + HIDDEN_FRAME_INTERVAL));
+        // Back on screen: the ack-paced pipe is all that limits it.
+        clock.hidden = false;
+        assert!(clock.has_room(start));
     }
 
     #[test]

@@ -9,14 +9,13 @@
 //! desktop, and a tab opened tomorrow against a compositor that has been
 //! restarted should not inherit the placements of windows that no longer exist.
 //!
-//! ponytail: position, workspace and minimized only. Snapping and maximizing
-//! are a size the compositor was told about too, so restoring them means
-//! re-sending it; remember them when a half-tiled window coming back floating
-//! turns out to matter.
+//! Snapping and maximizing are remembered too, and re-applied on the way back
+//! (see `desktop::connect`): a window that came back floating at full-screen
+//! size no longer followed the screen, so a resize left it hanging off it.
 
 use std::collections::HashMap;
 
-use super::WindowState;
+use super::{SnapZone, WindowState};
 
 /// Where one window sat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +24,7 @@ pub struct Placement {
     pub y: i32,
     pub workspace: u32,
     pub minimized: bool,
+    pub snap: Option<SnapZone>,
 }
 
 const KEY: &str = "webland.layout";
@@ -52,14 +52,21 @@ fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.session_storage().ok().flatten()
 }
 
-/// `id,x,y,workspace,minimized;…`; small enough not to want a JSON parser.
+/// `id,x,y,workspace,minimized,snap;...`; small enough not to want a JSON
+/// parser. Snap is 0 for none, then 1, 2, 3 for maximized, left, right.
 fn format(windows: &[WindowState]) -> String {
     windows
         .iter()
         .filter(|window| window.is_window())
         .map(|window| {
+            let snap = match window.snap {
+                None => 0,
+                Some(SnapZone::Maximize) => 1,
+                Some(SnapZone::Left) => 2,
+                Some(SnapZone::Right) => 3,
+            };
             format!(
-                "{},{},{},{},{}",
+                "{},{},{},{},{},{snap}",
                 window.id,
                 window.x,
                 window.y,
@@ -83,8 +90,29 @@ fn parse(text: &str) -> HashMap<u64, Placement> {
                 y: fields.next()?.parse().ok()?,
                 workspace: fields.next()?.parse().ok()?,
                 minimized: fields.next()? == "1",
+                // Absent in what an older page saved, which floated everything.
+                snap: match fields.next() {
+                    Some("1") => Some(SnapZone::Maximize),
+                    Some("2") => Some(SnapZone::Left),
+                    Some("3") => Some(SnapZone::Right),
+                    _ => None,
+                },
             };
             Some((id, placement))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SnapZone, parse};
+
+    #[test]
+    fn snap_survives_and_an_older_entry_still_reads() {
+        let placements = parse("7,10,20,1,0,3;8,5,6,0,1");
+        assert_eq!(placements[&7].snap, Some(SnapZone::Right));
+        assert_eq!((placements[&7].x, placements[&7].workspace), (10, 1));
+        assert_eq!(placements[&8].snap, None);
+        assert!(placements[&8].minimized);
+    }
 }

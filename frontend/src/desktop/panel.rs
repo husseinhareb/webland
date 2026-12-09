@@ -47,10 +47,13 @@ pub fn Panel(
         listener.forget();
     }
 
+    // As the shortcut does: switched without the keyboard, keys went on to a
+    // window on the workspace just left, out of sight.
     let switch_workspace = move |n: u32| {
         open.set(false);
-        current.set(n);
-        scene.with_value(|s| s.show_toast(format!("Workspace {}", n + 1), None));
+        if let Some(transport) = transport.get_value() {
+            scene.with_value(|s| crate::input::switch_workspace(s, &transport, n));
+        }
     };
 
     refit_when_toggled(settings.hide_panel);

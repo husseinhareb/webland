@@ -69,7 +69,11 @@ pub fn Window(
             }),
             WindowRequest::Maximize => set_maximized(true),
             WindowRequest::Unmaximize => set_maximized(false),
-            WindowRequest::Minimize => scene.with_value(|scene| scene.set_minimized(id, true)),
+            WindowRequest::Minimize => {
+                if let Some(transport) = transport.get_value() {
+                    scene.with_value(|scene| scene.minimize(id, &transport));
+                }
+            }
         }
     });
 

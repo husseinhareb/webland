@@ -5,7 +5,8 @@ target = "index.html"
 [serve]
 # Localhost only until the protocol has authentication (see docs/roadmap.md).
 addresses = ["127.0.0.1"]
-port = 3030
+# 3030 is the release service's, and what the tunnel serves (see run.sh).
+port = 3031
 
 # The protocol socket, served from the page's own origin at /ws.
 #

@@ -11,7 +11,6 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::PointerEvent;
 use webland_core::SurfaceId;
-use webland_protocol::{ClientMessage, encode};
 
 use crate::input::present_and_focus;
 use crate::protocol::WebSocketTransport;
@@ -32,7 +31,7 @@ pub fn Tasks(
     let pressed = StoredValue::new(None::<(u64, f64)>);
     let dragging = RwSignal::new(None::<u64>);
 
-    let click = move |id: u64| activate(scene, transport, current.get_untracked(), id);
+    let click = move |id: u64| activate(scene, transport, id);
 
     let down = move |event: PointerEvent, id: u64| {
         if event.button() == 0 {
@@ -121,7 +120,6 @@ pub fn Tasks(
 fn activate(
     scene: StoredValue<Scene, LocalStorage>,
     transport: StoredValue<Option<Rc<WebSocketTransport>>, LocalStorage>,
-    workspace: u32,
     id: u64,
 ) {
     scene.with_value(|s| s.launcher_open.set(false));
@@ -134,16 +132,8 @@ fn activate(
         // Clicking the active window hides it, and the one below it takes
         // the seat: a task button that does nothing on a second click looks
         // broken.
-        scene.with_value(|s| s.set_minimized(id, true));
-        let next = next_below(scene, workspace, id);
-        scene.with_value(|s| s.focused.set(next));
-        if let Some(next) = next
-            && let Some(transport) = transport.get_value()
-            && let Ok(frame) = encode(&ClientMessage::Focus {
-                id: SurfaceId(next),
-            })
-        {
-            transport.send(&frame);
+        if let Some(transport) = transport.get_value() {
+            scene.with_value(|s| s.minimize(id, &transport));
         }
         return;
     }
@@ -187,18 +177,6 @@ fn matches(stem: &str, app_id: &str) -> bool {
     // A suffix match is how `org.gnome.Nautilus` finds `nautilus`, but on two
     // or three letters it is not a match, it is a coincidence.
     stem.len().min(app_id.len()) >= 4 && (stem.ends_with(app_id) || app_id.ends_with(stem))
-}
-
-/// The topmost window on `workspace` other than `skip`, if there is one.
-fn next_below(scene: StoredValue<Scene, LocalStorage>, workspace: u32, skip: u64) -> Option<u64> {
-    scene.with_value(|s| {
-        s.windows.with(|ws| {
-            ws.iter()
-                .filter(|w| w.workspace == workspace && !w.minimized && w.id != skip)
-                .max_by_key(|w| w.z)
-                .map(|w| w.id)
-        })
-    })
 }
 
 /// How far a press may travel and still be a click, in CSS pixels.

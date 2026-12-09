@@ -53,6 +53,53 @@ impl Scene {
         }
     }
 
+    /// Hide a window, and if it held the focus, hand that to whatever is now on
+    /// top of the workspace: left where it was, every key typed after a
+    /// minimize went on reaching the window nobody could see.
+    pub fn minimize(&self, id: u64, transport: &WebSocketTransport) {
+        self.set_minimized(id, true);
+        if self.focused.get_untracked() != Some(id) {
+            return;
+        }
+        let workspace = self.workspace.get_untracked();
+        let next = self.windows.with_untracked(|ws| {
+            ws.iter()
+                .filter(|w| w.is_window() && w.workspace == workspace && !w.minimized)
+                .max_by_key(|w| w.z)
+                .map(|w| w.id)
+        });
+        self.focused.set(next);
+        if let Some(next) = next
+            && let Ok(frame) = encode(&ClientMessage::Focus {
+                id: SurfaceId(next),
+            })
+        {
+            transport.send(&frame);
+        }
+    }
+
+    /// Send a window to another workspace, and follow it there.
+    ///
+    /// Following matters: a window that vanishes because it was dropped
+    /// somewhere the user is not looking reads as having been closed. It comes
+    /// up on top with the keyboard too: followed without it, keys went on to
+    /// whatever window held them, left behind on the workspace before.
+    pub fn send_to_workspace(&self, id: u64, workspace: u32, transport: &WebSocketTransport) {
+        self.windows.update(|ws| {
+            if let Some(window) = ws.iter_mut().find(|w| w.id == id) {
+                window.workspace = workspace;
+                // A window arriving somewhere hidden is not what "send this
+                // there" means.
+                window.minimized = false;
+            }
+        });
+        self.workspace.set(workspace);
+        self.raise(SurfaceId(id));
+        if let Ok(frame) = encode(&ClientMessage::Focus { id: SurfaceId(id) }) {
+            transport.send(&frame);
+        }
+    }
+
     /// Whether the shell draws this window's titlebar.
     fn decorated(&self, id: u64) -> bool {
         self.windows
@@ -129,9 +176,17 @@ impl Scene {
         from_y: f64,
         transport: &WebSocketTransport,
     ) {
-        if self.is_maximized(id) || self.is_snapped(id) {
+        if self.is_maximized(id) {
             return;
         }
+        // Half-snapped, it resizes like any other and stops being snapped: the
+        // edge it is dragged to is the user's now, not the snap's.
+        self.windows.update(|ws| {
+            if let Some(window) = ws.iter_mut().find(|w| w.id == id) {
+                window.snap = None;
+                window.floating = None;
+            }
+        });
         self.raise(SurfaceId(id));
         let (orig_width, orig_height) = self.window_size_of(id);
         let (orig_x, orig_y) = self.window_origin(id);
@@ -298,7 +353,7 @@ impl Scene {
         };
         if let Some(workspace) = workspace_at(cx, cy) {
             self.move_to(id, from_x, from_y);
-            self.send_to_workspace(id, workspace);
+            self.send_to_workspace(id, workspace, transport);
         } else if let Some(zone) = preview {
             self.apply_snap(id, zone, transport);
         }

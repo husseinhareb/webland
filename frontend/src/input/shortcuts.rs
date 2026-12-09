@@ -149,7 +149,8 @@ pub fn commit_alt_tab(scene: &Scene, transport: &WebSocketTransport) {
     }
 }
 
-fn switch_workspace(scene: &Scene, transport: &WebSocketTransport, workspace: u32) {
+/// Show another workspace, and hand the keyboard to whatever is on top there.
+pub fn switch_workspace(scene: &Scene, transport: &WebSocketTransport, workspace: u32) {
     scene.workspace.set(workspace);
     scene.show_toast(format!("Workspace {}", workspace + 1), None);
     // Whatever is on top there takes the seat; an empty workspace focuses

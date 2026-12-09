@@ -5,11 +5,11 @@
 //! forwards what landed on a canvas and leaves its own chrome to Leptos. With the
 //! pointer locked there is no routing left to use. See [`super::locked`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use leptos::prelude::*;
-use web_sys::{Document, Element, MouseEvent};
+use web_sys::{Document, Element, HtmlCanvasElement, MouseEvent};
 use webland_core::SurfaceId;
 use webland_protocol::{InputEvent, Press};
 
@@ -100,6 +100,8 @@ pub fn install(
         });
     }
 
+    release_on_blur(transport.clone());
+
     // Right-clicking inside Webland belongs to the guest applications, not to
     // the browser's context menu.
     {
@@ -120,12 +122,18 @@ pub fn install(
         let last_click = last_click.clone();
         let pressed = pressed.clone();
         on_document(name, move |event: &MouseEvent| {
+            // The release of a press a client was sent goes to that client,
+            // whatever it lands on: the panel, a titlebar, or past the page.
+            if press == Press::Up && held(event.button()) {
+                forward_button(&transport, &latency, event.button(), press);
+                return;
+            }
             let doc = document();
             if let Some(doc) = locked_document(doc.as_ref()) {
                 // A client holding the pointer for its own camera gets the
                 // button raw; nothing of the shell is reachable while it does.
                 if locked::grabbed_by_client(&scene) {
-                    forward_button(&transport, &latency, event, press);
+                    forward_button(&transport, &latency, event.button(), press);
                     return;
                 }
                 let at = scene.virtual_cursor.get_untracked().unwrap_or((0.0, 0.0));
@@ -144,30 +152,101 @@ pub fn install(
                 }
                 return;
             }
-            if target_canvas(event).is_some() {
-                forward_button(&transport, &latency, event, press);
+            if press == Press::Down
+                && let Some(canvas) = target_canvas(event)
+            {
+                press_canvas(&transport, &latency, &canvas, event);
             }
         });
     }
 }
 
-fn forward_button(
+/// Forward a press on a client's canvas, pointing at it first: a window that
+/// opened or rose under a still pointer has had no motion, so the press went to
+/// the window it covered.
+fn press_canvas(
     transport: &WebSocketTransport,
     latency: &Latency,
+    canvas: &HtmlCanvasElement,
     event: &MouseEvent,
-    press: Press,
 ) {
-    if let Some(button) = evdev_button(event.button()) {
-        if press == Press::Down {
-            latency.input_sent();
-        }
+    if let Some(id) = canvas_surface_id(canvas)
+        && let Some(position) = surface_position(canvas, event)
+    {
         send(
             transport,
-            InputEvent::PointerButton {
-                button,
-                state: press,
+            InputEvent::PointerMotion {
+                id: SurfaceId(id),
+                position,
             },
         );
+    }
+    forward_button(transport, latency, event.button(), Press::Down);
+}
+
+thread_local! {
+    /// The DOM buttons a client was sent the press of and not yet the release.
+    /// smithay keeps the pointer on the window a button went down in until
+    /// every button is back up, so a lost release sent every later click to
+    /// that window, however far in the background, until it was closed.
+    static HELD: Cell<u8> = const { Cell::new(0) };
+}
+
+fn held(button: i16) -> bool {
+    evdev_button(button).is_some() && HELD.get() & (1 << button) != 0
+}
+
+pub(super) fn forward_button(
+    transport: &WebSocketTransport,
+    latency: &Latency,
+    button: i16,
+    press: Press,
+) {
+    if press == Press::Down && evdev_button(button).is_some() {
+        latency.input_sent();
+    }
+    send_button(transport, button, press);
+}
+
+fn send_button(transport: &WebSocketTransport, button: i16, press: Press) {
+    let Some(code) = evdev_button(button) else {
+        return;
+    };
+    let bit = 1u8 << button;
+    HELD.set(if press == Press::Down {
+        HELD.get() | bit
+    } else {
+        HELD.get() & !bit
+    });
+    send(
+        transport,
+        InputEvent::PointerButton {
+            button: code,
+            state: press,
+        },
+    );
+}
+
+/// A page that loses focus mid-press is never told of the release, so every
+/// button a client still holds is let go on the way out.
+fn release_on_blur(transport: Rc<WebSocketTransport>) {
+    let listener = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+        release_buttons(&transport);
+    });
+    if let Some(window) = web_sys::window() {
+        let _ = window.add_event_listener_with_callback(
+            "blur",
+            wasm_bindgen::JsCast::unchecked_ref(listener.as_ref()),
+        );
+    }
+    listener.forget();
+}
+
+fn release_buttons(transport: &WebSocketTransport) {
+    for button in 0..=2 {
+        if held(button) {
+            send_button(transport, button, Press::Up);
+        }
     }
 }
 

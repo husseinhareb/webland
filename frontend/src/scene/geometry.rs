@@ -125,6 +125,22 @@ pub fn centered(size: (f64, f64), over: (f64, f64, f64, f64), bounds: (f64, f64)
     (coord(x), coord(y))
 }
 
+/// Where a window that filled the screen goes when it stops being maximized:
+/// two thirds of the desktop, centred. A corner in CSS pixels and a client size
+/// in device pixels, as `WindowState::floating` holds them.
+#[must_use]
+pub fn restored_box(decorated: bool) -> (i32, i32, u32, u32) {
+    let (width, height) = desktop_bounds();
+    let size = client_size(width * 2.0 / 3.0, height * 2.0 / 3.0, decorated, true);
+    let (frame_width, frame_height) = frame_size(size.width, size.height, decorated);
+    (
+        coord((width - frame_width) / 2.0),
+        coord((height - frame_height) / 2.0),
+        size.width,
+        size.height,
+    )
+}
+
 /// The whole desktop, everything the panel has not taken, as a client size.
 #[must_use]
 pub fn maximized_size(decorated: bool) -> Size {

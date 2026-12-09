@@ -14,7 +14,7 @@ use webland_protocol::InputEvent;
 use crate::protocol::WebSocketTransport;
 use crate::scene::{Scene, element_at};
 
-use super::dom::{canvas_surface_id, target_canvas};
+use super::dom::{canvas_surface_id, surface_position, surface_position_at, target_canvas};
 use super::wire::send;
 
 /// Attach the wheel listener.
@@ -37,6 +37,15 @@ pub fn install(scene: &Scene, transport: &Rc<WebSocketTransport>) {
                         && let Some(id) = canvas_surface_id(canvas)
                     {
                         event.prevent_default();
+                        if let Some(position) = surface_position_at(canvas, cx, cy) {
+                            send(
+                                &transport,
+                                InputEvent::PointerMotion {
+                                    id: SurfaceId(id),
+                                    position,
+                                },
+                            );
+                        }
                         let (dx, dy) = wheel_pixels(&event);
                         send(
                             &transport,
@@ -65,6 +74,18 @@ pub fn install(scene: &Scene, transport: &Rc<WebSocketTransport>) {
                 return;
             };
             event.prevent_default();
+            // Where it turns, too: told only which window, the compositor
+            // scrolls at the pointer's last motion, a spot in another window's
+            // coordinates when this one came up under a still pointer.
+            if let Some(position) = surface_position(&canvas, &event) {
+                send(
+                    &transport,
+                    InputEvent::PointerMotion {
+                        id: SurfaceId(id),
+                        position,
+                    },
+                );
+            }
             let (dx, dy) = wheel_pixels(&event);
             send(
                 &transport,

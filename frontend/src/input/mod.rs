@@ -20,5 +20,5 @@ mod wire;
 pub use clipboard::set_clipboard;
 pub use keyboard::{lock_keyboard, release_modifiers, unlock_keyboard};
 pub use locked::viewport;
-pub use shortcuts::present_and_focus;
+pub use shortcuts::{present_and_focus, switch_workspace};
 pub use wire::wire;

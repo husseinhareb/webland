@@ -154,7 +154,8 @@ cargo install trunk
 `run.sh` drives both halves:
 
 ```sh
-./run.sh            # backend and trunk serve, debug build
+./run.sh            # release build, installed and (re)started as webland.service
+./run.sh dev        # backend and trunk serve, debug build, on port 3031
 ./run.sh release    # build both in release, then run the server alone
 ./run.sh build      # release build only
 ./run.sh run        # run the release build without rebuilding
@@ -162,7 +163,7 @@ cargo install trunk
 ./run.sh check      # fmt, clippy and tests for both halves, plus a wasm build
 ```
 
-Open `http://127.0.0.1:3030/` and log in on the greeter with the username and password of the account the server runs as. The page reaches the protocol socket at `/ws` on its own origin, so only one port ever needs to be reachable. In development trunk serves the page and forwards `/ws` and `/api` to the backend; in release the server serves the built page itself, and is the only process.
+Open `http://127.0.0.1:3030/` (`3031` for `dev`) and log in on the greeter with the username and password of the account the server runs as. The page reaches the protocol socket at `/ws` on its own origin, so only one port ever needs to be reachable. In development trunk serves the page and forwards `/ws` and `/api` to the backend; in release the server serves the built page itself, and is the only process.
 
 ### As a service
 
@@ -195,6 +196,7 @@ If windows are arriving without the zero-copy path, `cargo run --manifest-path b
 | `WEBLAND_SPAWN` | none | Program to start with the compositor (a name or path, without arguments) |
 | `WEBLAND_SIZE` | `1280x800` | Screen size until a browser connects and reports its own |
 | `WEBLAND_PORT` | `3030` | Port the page is served on |
+| `WEBLAND_DEV_PORT` | `3031` | Port `run.sh dev` serves the page on, kept off the release port |
 | `WEBLAND_WS` | `127.0.0.1:9001` | Address the server binds to (`127.0.0.1:3030` in release, where it serves the page too) |
 | `WEBLAND_SITE` | none | Built frontend to serve; set by `run.sh release` and the service |
 | `WEBLAND_RENDER_NODE` | `/dev/dri/renderD128` | GPU to render and encode on |

@@ -32,6 +32,7 @@ use smithay::xwayland::xwm::{Reorder, ResizeEdge, WmWindowType, XwmId};
 use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
 
 use crate::Webland;
+use webland_protocol::WindowRequest;
 
 /// Start the X server and attach a window manager to it.
 ///
@@ -165,7 +166,18 @@ pub(crate) fn floats(window: &X11Surface) -> bool {
             .is_some_and(|min| Some(min) == window.max_size())
 }
 
+/// The longest input waits for X to confirm a raise. smithay skips a raise for
+/// a window it already has on top, and then nothing comes back at all.
+const X11_RESTACK_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
 impl Webland {
+    /// Queue a request from an X client for the browser, as a Wayland one's is.
+    fn x11_request(&mut self, window: &X11Surface, request: WindowRequest) {
+        if let Some(surface) = window.wl_surface() {
+            self.requests.push((surface.id(), request));
+        }
+    }
+
     /// Put the X window behind `surface` on top of X's own stacking.
     ///
     /// Every X window sits at the origin, since where it really is belongs to
@@ -177,10 +189,14 @@ impl Webland {
         let Some(window) = self.x11_for(surface).cloned() else {
             return;
         };
-        if let Some(wm) = self.xwm.as_mut()
-            && let Err(err) = wm.raise_window(&window)
-        {
-            tracing::warn!(%err, "could not raise an X11 window");
+        let Some(wm) = self.xwm.as_mut() else {
+            return;
+        };
+        match wm.raise_window(&window) {
+            Ok(()) => {
+                self.x11_restack = Some((window, std::time::Instant::now() + X11_RESTACK_WAIT));
+            }
+            Err(err) => tracing::warn!(%err, "could not raise an X11 window"),
         }
     }
 }
@@ -321,17 +337,25 @@ impl XwmHandler for Webland {
         }
     }
 
+    /// X has restacked or resized a window: if it is the one just raised, the
+    /// input held for it can go.
     fn configure_notify(
         &mut self,
         _xwm: XwmId,
-        _window: X11Surface,
+        window: X11Surface,
         _geometry: Rectangle<i32, Logical>,
         _above: Option<u32>,
     ) {
+        if self
+            .x11_restack
+            .as_ref()
+            .is_some_and(|(raised, _)| *raised == window)
+        {
+            self.x11_restack = None;
+        }
     }
 
-    /// Both gestures belong to the browser: it draws the titlebar that would
-    /// start a move and the grip that would start a resize, and it acts on them
+    /// The browser draws the grip that would start a resize, and acts on it
     /// itself without the compositor hearing about it.
     fn resize_request(
         &mut self,
@@ -342,7 +366,24 @@ impl XwmHandler for Webland {
     ) {
     }
 
-    fn move_request(&mut self, _xwm: XwmId, _window: X11Surface, _button: u32) {}
+    /// A client that draws its own titlebar (GTK's, Electron's) starts its own
+    /// move and asks for its own maximize: the browser has no chrome of its own
+    /// on such a window to do it with, so these go where a Wayland client's go.
+    fn move_request(&mut self, _xwm: XwmId, window: X11Surface, _button: u32) {
+        self.x11_request(&window, WindowRequest::Move);
+    }
+
+    fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_request(&window, WindowRequest::Maximize);
+    }
+
+    fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_request(&window, WindowRequest::Unmaximize);
+    }
+
+    fn minimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_request(&window, WindowRequest::Minimize);
+    }
 
     fn disconnected(&mut self, _xwm: XwmId) {
         // `xwm` is deliberately left alone: see `xwm_state`.

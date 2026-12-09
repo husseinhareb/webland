@@ -6,6 +6,7 @@
 //! leave dragging visibly doing nothing.
 
 use leptos::prelude::*;
+use webland_protocol::Anchor;
 
 use crate::scene::{Scene, WindowState, pixel_ratio};
 
@@ -50,15 +51,12 @@ pub fn frame(scene: StoredValue<Scene, LocalStorage>, id: u64, workspace: u32) -
     // now, not where it was when the client asked, and hidden whenever its
     // parent is. Read reactively, so dragging the parent drags the menu with it.
     if let Some(anchor) = window.parent
-        && let Some(parent) = state(scene, anchor.parent.0)
+        && let Some((x, y, z, root)) = anchored(scene, anchor)
     {
         return format!(
-            "left:{}px; top:{}px; z-index:{}; width:{}px; {}",
-            f64::from(parent.x) + f64::from(anchor.x) / ratio,
-            f64::from(parent.y) + f64::from(anchor.y) / ratio,
-            parent.z + 1,
+            "left:{x}px; top:{y}px; z-index:{z}; width:{}px; {}",
             f64::from(window.width) / ratio,
-            hidden(&parent, workspace),
+            hidden(&root, workspace),
         );
     }
     format!(
@@ -69,6 +67,28 @@ pub fn frame(scene: StoredValue<Scene, LocalStorage>, id: u64, workspace: u32) -
         f64::from(window.width) / ratio,
         hidden(&window, workspace),
     )
+}
+
+/// Where a popup goes, in CSS pixels, its stacking, and the window at the root
+/// of its menus. A submenu hangs off a menu, whose own `x`, `y` and `z` are never
+/// set: read as the parent's, they drew every submenu near the desktop's corner,
+/// under every window.
+fn anchored(
+    scene: StoredValue<Scene, LocalStorage>,
+    anchor: Anchor,
+) -> Option<(f64, f64, i32, WindowState)> {
+    let parent = state(scene, anchor.parent.0)?;
+    let (x, y, z, root) = match parent.parent {
+        Some(up) => anchored(scene, up)?,
+        None => (f64::from(parent.x), f64::from(parent.y), parent.z, parent),
+    };
+    let ratio = pixel_ratio();
+    Some((
+        x + f64::from(anchor.x) / ratio,
+        y + f64::from(anchor.y) / ratio,
+        z + 1,
+        root,
+    ))
 }
 
 fn hidden(window: &WindowState, workspace: u32) -> &'static str {

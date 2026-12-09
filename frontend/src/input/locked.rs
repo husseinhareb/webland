@@ -23,8 +23,7 @@ use super::dom::{
     canvas_surface_id, clicked_element, dispatch_pointer_event, element_cursor_icon,
     resize_dir_of_element, surface_position_at, window_id_of_element,
 };
-use super::keymap::evdev_button;
-use super::pointer::{ClickState, Hovered, LastClick, Pressed};
+use super::pointer::{ClickState, Hovered, LastClick, Pressed, forward_button};
 use super::wire::send;
 
 /// Is a client holding the pointer for its own camera?
@@ -167,16 +166,9 @@ pub fn release(
     let Some(el) = element_at(doc, cx, cy) else {
         return;
     };
+    // A press a client was sent has had its release forwarded already; this one
+    // began on the shell, and a client has nothing to let go of.
     if el.dyn_ref::<HtmlCanvasElement>().is_some() {
-        if let Some(button) = evdev_button(event.button()) {
-            send(
-                transport,
-                InputEvent::PointerButton {
-                    button,
-                    state: Press::Up,
-                },
-            );
-        }
         return;
     }
     dispatch_pointer_event(&el, "pointerup", cx, cy, event.button());
@@ -220,17 +212,18 @@ pub fn press(
     if let Ok(canvas) = el.clone().dyn_into::<HtmlCanvasElement>() {
         if let Some(id) = canvas_surface_id(&canvas) {
             focus(scene, transport, id);
+            // As unlocked: the press goes where the pointer last moved.
+            if let Some(position) = surface_position_at(&canvas, cx, cy) {
+                send(
+                    transport,
+                    InputEvent::PointerMotion {
+                        id: SurfaceId(id),
+                        position,
+                    },
+                );
+            }
         }
-        if let Some(button) = evdev_button(event.button()) {
-            latency.input_sent();
-            send(
-                transport,
-                InputEvent::PointerButton {
-                    button,
-                    state: Press::Down,
-                },
-            );
-        }
+        forward_button(transport, latency, event.button(), Press::Down);
         return;
     }
     if let Some(id) = window_id_of_element(&el) {
@@ -262,7 +255,7 @@ fn titlebar_menu_took(
             && let Some(action) = action_el.get_attribute("data-action")
         {
             match action.as_str() {
-                "minimize" => scene.set_minimized(id, true),
+                "minimize" => scene.minimize(id, transport),
                 "maximize" => scene.toggle_maximize(id, transport),
                 "close" => close(transport, id),
                 _ => {}
@@ -275,7 +268,7 @@ fn titlebar_menu_took(
                 .get_attribute("data-workspace")
                 .and_then(|ws| ws.parse().ok())
         {
-            scene.send_to_workspace(id, ws);
+            scene.send_to_workspace(id, ws, transport);
             scene.titlebar_menu.set(None);
             return true;
         }
@@ -315,7 +308,7 @@ fn chrome_took(
         } else if class.contains("maximize") {
             scene.toggle_maximize(id, transport);
         } else if class.contains("minimize") {
-            scene.set_minimized(id, true);
+            scene.minimize(id, transport);
         }
         return true;
     }

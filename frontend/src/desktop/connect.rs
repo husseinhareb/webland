@@ -78,7 +78,12 @@ pub fn connect(status: RwSignal<String>, scene: Scene) -> Option<Rc<WebSocketTra
         crate::input::release_modifiers(&opened);
         // And which keyboard it is, if the viewer said.
         send_keymap(&opened, settings, false);
-        measure_refresh(opened.clone(), Vec::new());
+        measure_refresh(
+            opened.clone(),
+            Rc::new(RefreshState::default()),
+            Vec::new(),
+            performance_now() + REFRESH_WARMUP_MS,
+        );
     }));
     follow_keymap(transport.clone(), settings);
     follow_window(transport.clone(), scene.clone());
@@ -213,11 +218,14 @@ fn apply(scene: &Scene, ack: &WebSocketTransport, message: ServerMessage) {
     // A new window opens maximized: the compositor configures it at the
     // whole screen anyway, which floating at the cascade offset leaves
     // hanging off the bottom. One the tab remembers goes back where it was,
-    // and a dialog or a fixed-size window keeps its own size.
-    if let Some((id, false)) = fresh
-        && !scene.remembers(id)
-    {
-        scene.set_maximized_with_transport(id.0, true, ack);
+    // fitted again if it was snapped, to a screen that may have changed size
+    // since; a dialog or a fixed-size window keeps its own size.
+    if let Some((id, floating)) = fresh {
+        if let Some(zone) = scene.remembered_snap(id) {
+            scene.apply_snap(id.0, zone, ack);
+        } else if !floating && !scene.remembers(id) {
+            scene.set_maximized_with_transport(id.0, true, ack);
+        }
     }
 }
 
@@ -305,22 +313,71 @@ fn follow_keymap(transport: Rc<WebSocketTransport>, settings: Settings) {
 /// 60 Hz.
 const REFRESH_SAMPLES: usize = 120;
 
+/// A page's first seconds are not its steady state. On a 200 Hz screen Chromium
+/// has been seen ramping animation frames from 60 up to about 160 Hz after load
+/// and then settling back at 60; measured inside the ramp, the compositor ticked
+/// at 200 Hz for the whole session, three times the frames, bytes and encoder
+/// time the browser ever showed.
+const REFRESH_WARMUP_MS: f64 = 3000.0;
+
+/// Between measurements, so a screen that changes rate (a window dragged to
+/// another monitor, a power mode) is followed.
+const REFRESH_REPEAT_MS: i32 = 5000;
+
+/// A change smaller than this is jitter, not a different screen.
+const REFRESH_TOLERANCE: f64 = 0.03;
+
+/// Milliseconds on the browser's monotonic clock.
+fn performance_now() -> f64 {
+    web_sys::window()
+        .and_then(|window| window.performance())
+        .map_or(0.0, |performance| performance.now())
+}
+
+/// What the last measurements were and what the compositor was last told.
+#[derive(Default)]
+struct RefreshState {
+    previous: Cell<u32>,
+    sent: Cell<u32>,
+}
+
+/// The rate to tell the compositor, if it is not already what it has.
+///
+/// The first measurement is taken as it comes. After that the rate only moves
+/// once two measurements in a row agree: a page that is busy, or being
+/// throttled, takes animation frames at 36 Hz for a few seconds on a 60 Hz
+/// screen, and following that down cut the frame rate for as long as it lasted.
+/// The lower of the pair is used, since a wrongly high tick costs bandwidth and
+/// encoder time every frame and a wrongly low one only caps the frame rate.
+fn refresh_to_send(measured: u32, previous: u32, sent: u32) -> Option<u32> {
+    if previous == 0 {
+        return Some(measured);
+    }
+    if f64::from(measured.abs_diff(previous)) > f64::from(previous) * REFRESH_TOLERANCE {
+        return None;
+    }
+    let candidate = measured.min(previous);
+    (f64::from(candidate.abs_diff(sent)) > f64::from(sent) * REFRESH_TOLERANCE).then_some(candidate)
+}
+
 /// Time animation frames and tell the compositor the display's refresh, which
-/// it paces frame callbacks to.
+/// it paces frame callbacks to, then do it again every few seconds.
 ///
 /// A hidden page gets no animation frames, so a tab opened in the background
 /// measures once it is first shown, and the compositor assumes 60 Hz until
-/// then.
-fn measure_refresh(transport: Rc<WebSocketTransport>, mut stamps: Vec<f64>) {
+/// then. Frames before `from` are the page still settling and are not counted.
+fn measure_refresh(
+    transport: Rc<WebSocketTransport>,
+    state: Rc<RefreshState>,
+    mut stamps: Vec<f64>,
+    from: f64,
+) {
     request_animation_frame(move || {
-        if let Some(now) = web_sys::window()
-            .and_then(|window| window.performance())
-            .map(|performance| performance.now())
-        {
-            stamps.push(now);
+        if performance_now() >= from {
+            stamps.push(performance_now());
         }
         if stamps.len() < REFRESH_SAMPLES {
-            return measure_refresh(transport, stamps);
+            return measure_refresh(transport, state, stamps, from);
         }
         let deltas: Vec<f64> = stamps.windows(2).map(|pair| pair[1] - pair[0]).collect();
         let mut sorted = deltas.clone();
@@ -336,11 +393,24 @@ fn measure_refresh(transport: Rc<WebSocketTransport>, mut stamps: Vec<f64>) {
         #[allow(clippy::cast_precision_loss)]
         let interval = near.iter().sum::<f64>() / near.len() as f64;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let millihertz = (1_000_000.0 / interval).round() as u32;
-        if interval > 0.0
-            && let Ok(frame) = encode(&ClientMessage::RefreshRate { millihertz })
-        {
-            transport.send(&frame);
+        let measured = (1_000_000.0 / interval).round() as u32;
+        if interval > 0.0 {
+            let previous = state.previous.replace(measured);
+            if let Some(millihertz) = refresh_to_send(measured, previous, state.sent.get())
+                && let Ok(frame) = encode(&ClientMessage::RefreshRate { millihertz })
+            {
+                transport.send(&frame);
+                state.sent.set(millihertz);
+            }
+        }
+        let again = Closure::once_into_js(move || {
+            measure_refresh(transport, state, Vec::new(), 0.0);
+        });
+        if let Some(window) = web_sys::window() {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                again.unchecked_ref(),
+                REFRESH_REPEAT_MS,
+            );
         }
     });
 }
@@ -356,5 +426,33 @@ fn send_keymap(transport: &WebSocketTransport, settings: Settings, changed: bool
         variant: settings.variant.get_untracked().trim().to_owned(),
     }) {
         transport.send(&frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refresh_to_send;
+
+    #[test]
+    fn the_first_measurement_is_sent() {
+        assert_eq!(refresh_to_send(144_000, 0, 0), Some(144_000));
+    }
+
+    #[test]
+    fn one_odd_measurement_moves_nothing() {
+        // A dip to 36 Hz on a 60 Hz screen, and the spike back up from it.
+        assert_eq!(refresh_to_send(36_000, 60_000, 60_000), None);
+        assert_eq!(refresh_to_send(200_000, 60_000, 60_000), None);
+    }
+
+    #[test]
+    fn two_that_agree_move_it_either_way() {
+        assert_eq!(refresh_to_send(36_100, 36_000, 60_000), Some(36_000));
+        assert_eq!(refresh_to_send(200_100, 199_900, 60_000), Some(199_900));
+    }
+
+    #[test]
+    fn jitter_is_not_a_change() {
+        assert_eq!(refresh_to_send(60_500, 59_900, 60_000), None);
     }
 }

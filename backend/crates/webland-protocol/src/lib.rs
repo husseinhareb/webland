@@ -562,6 +562,12 @@ pub enum ClientMessage {
         height: u32,
         pixels: Vec<u8>,
     },
+    /// Whether anyone can see a surface: `false` once its window is minimized or
+    /// on another workspace, `true` when it comes back. A hidden surface keeps
+    /// its stream, so it is current the moment it returns, but the compositor
+    /// sends it a frame only every half second. Surfaces are visible until told
+    /// otherwise, and a browser says so for every window it learns of.
+    SurfaceVisible { id: SurfaceId, visible: bool },
 }
 
 #[cfg(test)]
